@@ -158,6 +158,7 @@ func Root(cx *core.Scope) core.Node {
 	var smoothFPS float64
 	var frameTick int
 	var lastPan core.Point
+	var panActive bool
 
 	orbitLayer := core.View{
 		TestID: "street-look-layer",
@@ -171,12 +172,23 @@ func Root(cx *core.Scope) core.Node {
 		OnPan: func(e core.PanEvent) {
 			switch e.Phase {
 			case core.GestureBegan:
-				lastPan = core.Point{}
+				panActive = true
+				lastPan = e.Translation
 			case core.GestureChanged:
+				if !panActive {
+					panActive = true
+					lastPan = e.Translation
+					return
+				}
 				dx := float64(e.Translation.X - lastPan.X)
 				dy := float64(e.Translation.Y - lastPan.Y)
 				lastPan = e.Translation
+				if math.Abs(dx) > 120 || math.Abs(dy) > 120 {
+					return
+				}
 				cam.lookBy(dx, dy)
+			case core.GestureEnded, core.GestureCancelled:
+				panActive = false
 			}
 		},
 		OnWheel: func(e core.WheelEvent) {
