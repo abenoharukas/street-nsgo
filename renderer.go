@@ -78,6 +78,9 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
+	if (texel.a < 0.45) {
+		discard;
+	}
 	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
 	let base_color = pbr_draw.base_color.rgb * texel.rgb;
 	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
@@ -100,6 +103,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 	let mapped = aces_tonemap(lit * env.params.z);
 	return vec4<f32>(linear_to_srgb(mapped), 1.0);
+}
+
+@fragment
+fn fs_blend(in: VertexOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(base_tex, base_samp, in.uv);
+	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
+	let glow = (pbr_draw.emissive.rgb * em_texel.rgb + pbr_draw.base_color.rgb * texel.rgb * 0.25) * texel.a;
+	let mapped = aces_tonemap(glow * env.params.z * 0.55);
+	return vec4<f32>(linear_to_srgb(mapped), texel.a * 0.65);
 }
 `
 
@@ -149,11 +161,12 @@ type uploadedPrimitive struct {
 }
 
 type gpuDrawable struct {
-	mesh      *render3d.GPUMesh
-	texGroup  *gpu.BindGroup
-	draw      *render3d.PBRDrawBuffer
-	worldMin  math3d.Vec3
-	worldMax  math3d.Vec3
+	mesh     *render3d.GPUMesh
+	texGroup *gpu.BindGroup
+	draw     *render3d.PBRDrawBuffer
+	worldMin math3d.Vec3
+	worldMax math3d.Vec3
+	isBlend  bool
 }
 
 type texPairKey struct {
@@ -174,6 +187,7 @@ type Renderer struct {
 	skyBG      *gpu.BindGroup
 	envBuf     *gpu.Buffer
 	pipe       *gpu.Pipeline
+	blendPipe  *gpu.Pipeline
 	skyPipe    *gpu.Pipeline
 
 	sampler  *render3d.GPUSampler
@@ -375,6 +389,31 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("create pipeline: %w", err)
 	}
+	r.blendPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.blend_pbr",
+		Layouts:       layouts,
+		Vertex:        gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
+		Fragment:      gpu.ShaderStage{Module: mod, EntryPoint: "fs_blend"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       gpu.FormatDepth24Plus,
+			DepthWrite:   false,
+			DepthCompare: gpu.CompareLessEqual,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    dev.SurfaceFormat(),
+			Blend:     gpu.BlendAdditive(),
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create blend pipeline: %w", err)
+	}
 	r.skyColor = core.RGB(0x1e2b42)
 	return nil
 }
@@ -541,8 +580,11 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				Alpha:     1,
 				Roughness: 0.7,
 			}
+			isBlend := false
 			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
-				mat = r.scene.Materials[up.materialID].PBR
+				sm := r.scene.Materials[up.materialID]
+				mat = sm.PBR
+				isBlend = sm.AlphaMode == "BLEND"
 			}
 			db, err := render3d.NewPBRDrawBuffer(r.cx, r.dev, r.drawLayout, render3d.NewPBRDrawUniform(inst.World, mat), true)
 			if err != nil {
@@ -555,6 +597,7 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				draw:     db,
 				worldMin: inst.WorldMin,
 				worldMax: inst.WorldMax,
+				isBlend:  isBlend,
 			})
 		}
 		r.nextDrawable++
@@ -639,15 +682,32 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, exposure float32, 
 
 		frustum := cam.Frustum()
 		drawn := 0
+		var blendList []int
 		for i := range r.drawables {
 			d := &r.drawables[i]
 			if !aabbInFrustum(frustum, d.worldMin, d.worldMax) {
+				continue
+			}
+			if d.isBlend {
+				blendList = append(blendList, i)
 				continue
 			}
 			pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
 			pass.SetBindGroup(baseColorGroup, d.texGroup)
 			d.mesh.Draw(pass)
 			drawn++
+		}
+		if len(blendList) > 0 && r.blendPipe != nil && r.blendPipe.Valid() {
+			pass.SetPipeline(r.blendPipe)
+			pass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+			r.lights.Bind(pass)
+			for _, idx := range blendList {
+				d := &r.drawables[idx]
+				pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
+				pass.SetBindGroup(baseColorGroup, d.texGroup)
+				d.mesh.Draw(pass)
+				drawn++
+			}
 		}
 		r.lastDrawn = drawn
 		r.lastTotal = len(r.drawables)

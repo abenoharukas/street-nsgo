@@ -65,6 +65,8 @@ type streetMaterial struct {
 	PBR            render3d.PBRMaterial
 	BaseTexIdx     int // -1 if none
 	EmissiveTexIdx int // -1 if none
+	AlphaMode      string
+	AlphaCutoff    float32
 	DoubleSide     bool
 }
 
@@ -152,8 +154,10 @@ type rawGLBDoc struct {
 		} `json:"primitives"`
 	} `json:"meshes"`
 	Materials []struct {
-		Name                 string `json:"name"`
-		DoubleSided          bool   `json:"doubleSided"`
+		Name                 string   `json:"name"`
+		DoubleSided          bool     `json:"doubleSided"`
+		AlphaMode            string   `json:"alphaMode"`
+		AlphaCutoff          *float32 `json:"alphaCutoff"`
 		PBRMetallicRoughness *struct {
 			BaseColorFactor  []float32 `json:"baseColorFactor"`
 			MetallicFactor   *float32  `json:"metallicFactor"`
@@ -288,6 +292,10 @@ func loadStreetGLB(glbPath, jsonPath string) (*streetScene, error) {
 
 	// Parse materials.
 	for i, m := range doc.Materials {
+		cutoff := float32(0.5)
+		if m.AlphaCutoff != nil {
+			cutoff = *m.AlphaCutoff
+		}
 		mat := streetMaterial{
 			PBR: render3d.PBRMaterial{
 				BaseColor: math3d.Vec3{X: 1, Y: 1, Z: 1},
@@ -297,6 +305,8 @@ func loadStreetGLB(glbPath, jsonPath string) (*streetScene, error) {
 			},
 			BaseTexIdx:     -1,
 			EmissiveTexIdx: -1,
+			AlphaMode:      m.AlphaMode,
+			AlphaCutoff:    cutoff,
 			DoubleSide:     m.DoubleSided,
 		}
 		if p := m.PBRMetallicRoughness; p != nil {
