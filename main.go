@@ -355,6 +355,13 @@ func Root(cx *core.Scope) core.Node {
 		OnReady: func(dev *gpu.Device) {
 			if err := renderer.SetupCore(cx, dev); err != nil {
 				errSig.Set(err.Error())
+				return
+			}
+			if attached {
+				if sc := loadedScene.Load(); sc != nil {
+					renderer.AttachScene(sc)
+					statusSig.Set("Uploading GPU meshes & textures...")
+				}
 			}
 		},
 		OnFrame: func(f *gpu.Frame) {

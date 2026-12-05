@@ -19,7 +19,7 @@ const (
 	baseColorGroup = render3d.PBRDrawGroup + 1
 )
 
-const streetShaderWGSL = render3d.CameraWGSL + render3d.LightWGSL + `
+const streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + `
 struct PBRDrawUniform {
 	model: mat4x4<f32>,
 	normal_matrix: mat4x4<f32>,
@@ -74,7 +74,9 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 	let e = 0.14;
 	return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
 }
+`
 
+const streetShaderWGSL = streetShaderCommonWGSL + `
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
@@ -104,14 +106,34 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let mapped = aces_tonemap(lit * env.params.z);
 	return vec4<f32>(linear_to_srgb(mapped), 1.0);
 }
+`
 
+// streetBlendShaderWGSL is compiled as a separate ShaderModule because NSGo's shaderir
+// binds a single fragment entry point per module.
+const streetBlendShaderWGSL = streetShaderCommonWGSL + `
 @fragment
 fn fs_blend(in: VertexOut) -> @location(0) vec4<f32> {
+	let radial_d = length(in.uv - vec2<f32>(0.5, 0.5)) * 2.0;
+	if (radial_d >= 1.0) {
+		discard;
+	}
 	let texel = textureSample(base_tex, base_samp, in.uv);
+	if (texel.a <= 0.002) {
+		discard;
+	}
 	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
-	let glow = (pbr_draw.emissive.rgb * em_texel.rgb + pbr_draw.base_color.rgb * texel.rgb * 0.25) * texel.a;
-	let mapped = aces_tonemap(glow * env.params.z * 0.55);
-	return vec4<f32>(linear_to_srgb(mapped), texel.a * 0.65);
+	let glow = pbr_draw.emissive.rgb * em_texel.rgb + pbr_draw.base_color.rgb * texel.rgb * 0.65;
+	let mapped = aces_tonemap(glow * env.params.z * 0.65);
+
+	let edge = clamp(1.0 - radial_d, 0.0, 1.0);
+	let radial_falloff = edge * edge * (3.0 - 2.0 * edge);
+	var falloff = texel.a * texel.a * radial_falloff * 0.55;
+	if (env.params.w > 0.5) {
+		let dist = length(camera.eye.xyz - in.world_pos * camera.eye.w);
+		let fog_t = clamp((dist - env.params.x) / max(env.params.y - env.params.x, 1.0), 0.0, 0.85);
+		falloff = falloff * (1.0 - fog_t);
+	}
+	return vec4<f32>(linear_to_srgb(mapped), falloff);
 }
 `
 
@@ -359,6 +381,10 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("compile wgsl: %w", err)
 	}
+	blendMod, err := gpu.CompileWGSL(streetBlendShaderWGSL)
+	if err != nil {
+		return fmt.Errorf("compile blend wgsl: %w", err)
+	}
 	layouts := make([]*gpu.BindGroupLayout, baseColorGroup+1)
 	layouts[render3d.CameraGroup] = r.camBuf.Layout()
 	layouts[render3d.LightGroup] = r.lights.Layout()
@@ -392,8 +418,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	r.blendPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.blend_pbr",
 		Layouts:       layouts,
-		Vertex:        gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
-		Fragment:      gpu.ShaderStage{Module: mod, EntryPoint: "fs_blend"},
+		Vertex:        gpu.ShaderStage{Module: blendMod, EntryPoint: "vs_main"},
+		Fragment:      gpu.ShaderStage{Module: blendMod, EntryPoint: "fs_blend"},
 		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
@@ -424,6 +450,7 @@ func (r *Renderer) AttachScene(sc *streetScene) {
 	r.gpuTexs = make([]*render3d.GPUTexture, len(sc.Images))
 	r.pairBGs = make(map[texPairKey]*gpu.BindGroup)
 	r.meshes = make([][]uploadedPrimitive, len(sc.Meshes))
+	r.drawables = nil
 	r.nextTex = 0
 	r.nextMesh = 0
 	r.nextDrawable = 0
@@ -507,8 +534,6 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			} else {
 				r.gpuTexs[r.nextTex] = tex
 			}
-			// Release CPU image once uploaded.
-			r.scene.Images[r.nextTex] = nil
 		}
 		r.nextTex++
 		ops++
@@ -534,14 +559,28 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 					if bg, ok := r.pairBGs[key]; ok {
 						tg = bg
 					} else {
-						baseT := r.whiteTex.Texture()
-						if key.base >= 0 && key.base < len(r.gpuTexs) && r.gpuTexs[key.base] != nil {
-							baseT = r.gpuTexs[key.base].Texture()
+						ensureTex := func(idx int) *gpu.Texture {
+							if idx < 0 || idx >= len(r.gpuTexs) {
+								return r.whiteTex.Texture()
+							}
+							if r.gpuTexs[idx] != nil && r.gpuTexs[idx].Texture().Valid() {
+								return r.gpuTexs[idx].Texture()
+							}
+							if idx < len(r.scene.Images) && r.scene.Images[idx] != nil {
+								if tex, err := render3d.UploadTexture(r.cx, r.dev, r.scene.Images[idx], render3d.TextureUpload{
+									Label:    fmt.Sprintf("street.tex.%d", idx),
+									SRGB:     true,
+									Mipmaps:  true,
+									Retained: true,
+								}); err == nil {
+									r.gpuTexs[idx] = tex
+									return tex.Texture()
+								}
+							}
+							return r.whiteTex.Texture()
 						}
-						emT := r.whiteTex.Texture()
-						if key.em >= 0 && key.em < len(r.gpuTexs) && r.gpuTexs[key.em] != nil {
-							emT = r.gpuTexs[key.em].Texture()
-						}
+						baseT := ensureTex(key.base)
+						emT := ensureTex(key.em)
 						if bg, err := r.dev.CreateBindGroupDesc(r.cx, gpu.BindGroupDesc{
 							Label:  fmt.Sprintf("street.pair_%d_%d", key.base, key.em),
 							Layout: r.texLayout,
@@ -551,7 +590,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 								{Binding: 2, Buffer: r.envBuf, Size: 64},
 								{Binding: 3, Texture: emT},
 							},
-						}); err == nil {
+						}); err != nil {
+							fmt.Printf("CreateBindGroupDesc pair_%d_%d err: %v\n", key.base, key.em, err)
+						} else {
 							r.pairBGs[key] = bg
 							tg = bg
 						}
@@ -563,8 +604,6 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				materialID: p.MaterialID,
 				texGroup:   tg,
 			})
-			// Release CPU geometry once uploaded.
-			sm.Primitives[pi].Mesh = render3d.Mesh{}
 		}
 		r.meshes[r.nextMesh] = prims
 		r.nextMesh++
