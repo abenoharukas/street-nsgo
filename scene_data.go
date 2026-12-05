@@ -1,0 +1,650 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/nsgo-dev/game/pkg/math3d"
+	"github.com/nsgo-dev/game/pkg/render3d"
+)
+
+const (
+	defaultGLBPath       = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
+	defaultSceneJSONPath = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
+)
+
+// SceneConfig mirrors streets/native/playground-scene.json.
+type SceneConfig struct {
+	Directional struct {
+		Color     string     `json:"color"`
+		Intensity float32    `json:"intensity"`
+		Pos       [3]float32 `json:"pos"`
+	} `json:"directional"`
+	Hemisphere struct {
+		Sky       string  `json:"sky"`
+		Ground    string  `json:"ground"`
+		Intensity float32 `json:"intensity"`
+	} `json:"hemisphere"`
+	Points []struct {
+		Color     string     `json:"color"`
+		Intensity float32    `json:"intensity"`
+		Distance  float32    `json:"distance"`
+		Decay     float32    `json:"decay"`
+		Pos       [3]float32 `json:"pos"`
+	} `json:"points"`
+	Sky struct {
+		Zenith  string  `json:"zenith"`
+		Horizon string  `json:"horizon"`
+		Sun     string  `json:"sun"`
+		Cloud   float32 `json:"cloud"`
+	} `json:"sky"`
+	Fog struct {
+		Color string  `json:"color"`
+		Near  float32 `json:"near"`
+		Far   float32 `json:"far"`
+	} `json:"fog"`
+	Camera struct {
+		Pos    [3]float32 `json:"pos"`
+		Target [3]float32 `json:"target"`
+		FOV    float32    `json:"fov"`
+	} `json:"camera"`
+}
+
+type streetMaterial struct {
+	PBR            render3d.PBRMaterial
+	BaseTexIdx     int // -1 if none
+	EmissiveTexIdx int // -1 if none
+	DoubleSide     bool
+}
+
+type streetPrimitive struct {
+	Mesh       render3d.Mesh
+	MaterialID int
+	LocalMin   math3d.Vec3
+	LocalMax   math3d.Vec3
+}
+
+type streetMesh struct {
+	Primitives []streetPrimitive
+}
+
+type streetInstance struct {
+	MeshID   int
+	World    math3d.Mat4
+	WorldMin math3d.Vec3
+	WorldMax math3d.Vec3
+}
+
+type streetScene struct {
+	Config    SceneConfig
+	Images    []image.Image
+	Materials []streetMaterial
+	Meshes    []streetMesh
+	Instances []streetInstance
+}
+
+func loadSceneConfig(path string) (SceneConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return SceneConfig{}, err
+	}
+	var cfg SceneConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return SceneConfig{}, err
+	}
+	return cfg, nil
+}
+
+func parseHexRGB(s string, fallback math3d.Vec3) math3d.Vec3 {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "#")
+	if len(s) != 6 {
+		return fallback
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return fallback
+	}
+	r := srgbToLinear(float32((v>>16)&0xFF) / 255.0)
+	g := srgbToLinear(float32((v>>8)&0xFF) / 255.0)
+	b := srgbToLinear(float32(v&0xFF) / 255.0)
+	return math3d.Vec3{X: r, Y: g, Z: b}
+}
+
+func srgbToLinear(c float32) float32 {
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return float32(math.Pow(float64((c+0.055)/1.055), 2.4))
+}
+
+type rawGLBDoc struct {
+	Scenes []struct {
+		Nodes []int `json:"nodes"`
+	} `json:"scenes"`
+	Scene int `json:"scene"`
+	Nodes []struct {
+		Name        string     `json:"name"`
+		Mesh        *int       `json:"mesh"`
+		Children    []int      `json:"children"`
+		Matrix      []float32  `json:"matrix"`
+		Translation [3]float32 `json:"translation"`
+		Rotation    [4]float32 `json:"rotation"`
+		Scale       []float32  `json:"scale"`
+	} `json:"nodes"`
+	Meshes []struct {
+		Name       string `json:"name"`
+		Primitives []struct {
+			Attributes map[string]int `json:"attributes"`
+			Indices    *int           `json:"indices"`
+			Material   *int           `json:"material"`
+			Mode       *int           `json:"mode"`
+		} `json:"primitives"`
+	} `json:"meshes"`
+	Materials []struct {
+		Name                 string `json:"name"`
+		DoubleSided          bool   `json:"doubleSided"`
+		PBRMetallicRoughness *struct {
+			BaseColorFactor  []float32 `json:"baseColorFactor"`
+			MetallicFactor   *float32  `json:"metallicFactor"`
+			RoughnessFactor  *float32  `json:"roughnessFactor"`
+			BaseColorTexture *struct {
+				Index int `json:"index"`
+			} `json:"baseColorTexture"`
+		} `json:"pbrMetallicRoughness"`
+		EmissiveFactor  []float32 `json:"emissiveFactor"`
+		EmissiveTexture *struct {
+			Index int `json:"index"`
+		} `json:"emissiveTexture"`
+		Extensions map[string]json.RawMessage `json:"extensions"`
+	} `json:"materials"`
+	Textures []struct {
+		Source *int `json:"source"`
+	} `json:"textures"`
+	Images []struct {
+		BufferView *int   `json:"bufferView"`
+		MimeType   string `json:"mimeType"`
+	} `json:"images"`
+	BufferViews []struct {
+		Buffer     int `json:"buffer"`
+		ByteOffset int `json:"byteOffset"`
+		ByteLength int `json:"byteLength"`
+		ByteStride int `json:"byteStride"`
+	} `json:"bufferViews"`
+	Accessors []struct {
+		BufferView    *int   `json:"bufferView"`
+		ByteOffset    int    `json:"byteOffset"`
+		ComponentType int    `json:"componentType"`
+		Count         int    `json:"count"`
+		Type          string `json:"type"`
+	} `json:"accessors"`
+}
+
+func loadStreetGLB(glbPath, jsonPath string) (*streetScene, error) {
+	cfg, err := loadSceneConfig(jsonPath)
+	if err != nil {
+		return nil, fmt.Errorf("load scene json: %w", err)
+	}
+
+	data, err := os.ReadFile(glbPath)
+	if err != nil {
+		return nil, fmt.Errorf("read glb: %w", err)
+	}
+	if len(data) < 20 {
+		return nil, fmt.Errorf("glb too short")
+	}
+	if binary.LittleEndian.Uint32(data[0:4]) != 0x46546C67 {
+		return nil, fmt.Errorf("invalid glb magic")
+	}
+
+	totalLen := int(binary.LittleEndian.Uint32(data[8:12]))
+	if totalLen > len(data) {
+		totalLen = len(data)
+	}
+	var jsonChunk, binChunk []byte
+	off := 12
+	for off+8 <= totalLen {
+		clen := int(binary.LittleEndian.Uint32(data[off : off+4]))
+		ctype := binary.LittleEndian.Uint32(data[off+4 : off+8])
+		off += 8
+		if off+clen > totalLen {
+			break
+		}
+		if ctype == 0x4E4F534A && jsonChunk == nil {
+			jsonChunk = data[off : off+clen]
+		} else if ctype == 0x004E4942 && binChunk == nil {
+			binChunk = data[off : off+clen]
+		}
+		off += clen
+	}
+	if jsonChunk == nil {
+		return nil, fmt.Errorf("missing JSON chunk")
+	}
+
+	var doc rawGLBDoc
+	if err := json.Unmarshal(jsonChunk, &doc); err != nil {
+		return nil, fmt.Errorf("parse glb json: %w", err)
+	}
+
+	out := &streetScene{
+		Config:    cfg,
+		Images:    make([]image.Image, len(doc.Images)),
+		Materials: make([]streetMaterial, len(doc.Materials)),
+		Meshes:    make([]streetMesh, len(doc.Meshes)),
+	}
+
+	// Decode embedded PNG/JPEG images in parallel.
+	var imgIdx int64 = -1
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	var imgMu sync.Mutex
+	nextImg := 0
+	var imgWG sync.WaitGroup
+	for range workers {
+		imgWG.Add(1)
+		go func() {
+			defer imgWG.Done()
+			for {
+				imgMu.Lock()
+				i := nextImg
+				nextImg++
+				imgMu.Unlock()
+				if i >= len(doc.Images) {
+					return
+				}
+				img := doc.Images[i]
+				if img.BufferView == nil {
+					continue
+				}
+				bvIdx := *img.BufferView
+				if bvIdx < 0 || bvIdx >= len(doc.BufferViews) {
+					continue
+				}
+				bv := doc.BufferViews[bvIdx]
+				if bv.ByteOffset+bv.ByteLength > len(binChunk) {
+					continue
+				}
+				decoded, _, err := image.Decode(bytes.NewReader(binChunk[bv.ByteOffset : bv.ByteOffset+bv.ByteLength]))
+				if err == nil {
+					out.Images[i] = decoded
+				}
+			}
+		}()
+	}
+	_ = imgIdx
+	imgWG.Wait()
+
+	// Parse materials.
+	for i, m := range doc.Materials {
+		mat := streetMaterial{
+			PBR: render3d.PBRMaterial{
+				BaseColor: math3d.Vec3{X: 1, Y: 1, Z: 1},
+				Alpha:     1,
+				Metallic:  0,
+				Roughness: 0.7,
+			},
+			BaseTexIdx:     -1,
+			EmissiveTexIdx: -1,
+			DoubleSide:     m.DoubleSided,
+		}
+		if p := m.PBRMetallicRoughness; p != nil {
+			if len(p.BaseColorFactor) >= 3 {
+				mat.PBR.BaseColor = math3d.Vec3{X: p.BaseColorFactor[0], Y: p.BaseColorFactor[1], Z: p.BaseColorFactor[2]}
+			}
+			if len(p.BaseColorFactor) >= 4 {
+				mat.PBR.Alpha = p.BaseColorFactor[3]
+			}
+			if p.MetallicFactor != nil {
+				mat.PBR.Metallic = *p.MetallicFactor
+			}
+			if p.RoughnessFactor != nil {
+				mat.PBR.Roughness = *p.RoughnessFactor
+			}
+			if p.BaseColorTexture != nil && p.BaseColorTexture.Index >= 0 && p.BaseColorTexture.Index < len(doc.Textures) {
+				if src := doc.Textures[p.BaseColorTexture.Index].Source; src != nil && *src >= 0 && *src < len(out.Images) {
+					if out.Images[*src] != nil {
+						mat.BaseTexIdx = *src
+					}
+				}
+			}
+		}
+		if m.EmissiveTexture != nil && m.EmissiveTexture.Index >= 0 && m.EmissiveTexture.Index < len(doc.Textures) {
+			if src := doc.Textures[m.EmissiveTexture.Index].Source; src != nil && *src >= 0 && *src < len(out.Images) {
+				if out.Images[*src] != nil {
+					mat.EmissiveTexIdx = *src
+				}
+			}
+		}
+		if len(m.EmissiveFactor) >= 3 {
+			strength := float32(1.0)
+			if rawExt, ok := m.Extensions["KHR_materials_emissive_strength"]; ok {
+				var es struct {
+					EmissiveStrength float32 `json:"emissiveStrength"`
+				}
+				if json.Unmarshal(rawExt, &es) == nil && es.EmissiveStrength > 0 {
+					strength = es.EmissiveStrength
+				}
+			}
+			// playground_street_rt.glb bakes emissive in physical nits for ThreeRT;
+			// compress high nit values smoothly so signs and lanterns keep color and detail.
+			if strength > 3.0 {
+				strength = 0.95 + float32(math.Log1p(float64(strength-3.0)))*0.28
+			}
+			mat.PBR.Emissive = math3d.Vec3{
+				X: m.EmissiveFactor[0] * strength,
+				Y: m.EmissiveFactor[1] * strength,
+				Z: m.EmissiveFactor[2] * strength,
+			}
+		}
+		out.Materials[i] = mat
+	}
+
+	readVec3 := func(accIdx int) []math3d.Vec3 {
+		if accIdx < 0 || accIdx >= len(doc.Accessors) {
+			return nil
+		}
+		acc := doc.Accessors[accIdx]
+		if acc.BufferView == nil || acc.ComponentType != 5126 || acc.Type != "VEC3" {
+			return nil
+		}
+		bv := doc.BufferViews[*acc.BufferView]
+		stride := bv.ByteStride
+		if stride == 0 {
+			stride = 12
+		}
+		base := bv.ByteOffset + acc.ByteOffset
+		res := make([]math3d.Vec3, acc.Count)
+		for i := range acc.Count {
+			p := base + i*stride
+			if p+12 > len(binChunk) {
+				break
+			}
+			res[i] = math3d.Vec3{
+				X: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p : p+4])),
+				Y: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p+4 : p+8])),
+				Z: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p+8 : p+12])),
+			}
+		}
+		return res
+	}
+
+	readVec2 := func(accIdx int) []math3d.Vec2 {
+		if accIdx < 0 || accIdx >= len(doc.Accessors) {
+			return nil
+		}
+		acc := doc.Accessors[accIdx]
+		if acc.BufferView == nil || acc.ComponentType != 5126 || acc.Type != "VEC2" {
+			return nil
+		}
+		bv := doc.BufferViews[*acc.BufferView]
+		stride := bv.ByteStride
+		if stride == 0 {
+			stride = 8
+		}
+		base := bv.ByteOffset + acc.ByteOffset
+		res := make([]math3d.Vec2, acc.Count)
+		for i := range acc.Count {
+			p := base + i*stride
+			if p+8 > len(binChunk) {
+				break
+			}
+			res[i] = math3d.Vec2{
+				X: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p : p+4])),
+				Y: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p+4 : p+8])),
+			}
+		}
+		return res
+	}
+
+	readIndices := func(accIdx int) []uint32 {
+		if accIdx < 0 || accIdx >= len(doc.Accessors) {
+			return nil
+		}
+		acc := doc.Accessors[accIdx]
+		if acc.BufferView == nil {
+			return nil
+		}
+		bv := doc.BufferViews[*acc.BufferView]
+		base := bv.ByteOffset + acc.ByteOffset
+		res := make([]uint32, acc.Count)
+		switch acc.ComponentType {
+		case 5121: // UNSIGNED_BYTE
+			stride := bv.ByteStride
+			if stride == 0 {
+				stride = 1
+			}
+			for i := range acc.Count {
+				p := base + i*stride
+				if p < len(binChunk) {
+					res[i] = uint32(binChunk[p])
+				}
+			}
+		case 5123: // UNSIGNED_SHORT
+			stride := bv.ByteStride
+			if stride == 0 {
+				stride = 2
+			}
+			for i := range acc.Count {
+				p := base + i*stride
+				if p+2 <= len(binChunk) {
+					res[i] = uint32(binary.LittleEndian.Uint16(binChunk[p : p+2]))
+				}
+			}
+		case 5125: // UNSIGNED_INT
+			stride := bv.ByteStride
+			if stride == 0 {
+				stride = 4
+			}
+			for i := range acc.Count {
+				p := base + i*stride
+				if p+4 <= len(binChunk) {
+					res[i] = binary.LittleEndian.Uint32(binChunk[p : p+4])
+				}
+			}
+		}
+		return res
+	}
+
+	// Build meshes.
+	for mi, rm := range doc.Meshes {
+		var sm streetMesh
+		for _, rp := range rm.Primitives {
+			if rp.Mode != nil && *rp.Mode != 4 {
+				continue
+			}
+			posAcc, ok := rp.Attributes["POSITION"]
+			if !ok {
+				continue
+			}
+			pos := readVec3(posAcc)
+			if len(pos) == 0 {
+				continue
+			}
+			var nrm []math3d.Vec3
+			if nAcc, ok := rp.Attributes["NORMAL"]; ok {
+				nrm = readVec3(nAcc)
+			}
+			var uv []math3d.Vec2
+			if tAcc, ok := rp.Attributes["TEXCOORD_0"]; ok {
+				uv = readVec2(tAcc)
+			}
+			var idx []uint32
+			if rp.Indices != nil {
+				idx = readIndices(*rp.Indices)
+			}
+			// Drop primitives whose vertex/index count isn't valid triangles.
+			if len(idx) > 0 && len(idx)%3 != 0 {
+				continue
+			}
+			if len(idx) == 0 && len(pos)%3 != 0 {
+				continue
+			}
+
+			lmin := pos[0]
+			lmax := pos[0]
+			for _, p := range pos[1:] {
+				if p.X < lmin.X {
+					lmin.X = p.X
+				}
+				if p.Y < lmin.Y {
+					lmin.Y = p.Y
+				}
+				if p.Z < lmin.Z {
+					lmin.Z = p.Z
+				}
+				if p.X > lmax.X {
+					lmax.X = p.X
+				}
+				if p.Y > lmax.Y {
+					lmax.Y = p.Y
+				}
+				if p.Z > lmax.Z {
+					lmax.Z = p.Z
+				}
+			}
+			matID := -1
+			if rp.Material != nil && *rp.Material >= 0 && *rp.Material < len(out.Materials) {
+				matID = *rp.Material
+			}
+			sm.Primitives = append(sm.Primitives, streetPrimitive{
+				Mesh: render3d.Mesh{
+					Positions: pos,
+					Normals:   nrm,
+					UVs:       uv,
+					Indices:   idx,
+				},
+				MaterialID: matID,
+				LocalMin:   lmin,
+				LocalMax:   lmax,
+			})
+		}
+		out.Meshes[mi] = sm
+	}
+
+	// Traverse scene graph to collect mesh instances with world matrices.
+	nodeMatrix := func(ni int) math3d.Mat4 {
+		n := doc.Nodes[ni]
+		if len(n.Matrix) == 16 {
+			var m math3d.Mat4
+			copy(m[:], n.Matrix)
+			return m
+		}
+		t := math3d.Vec3{X: n.Translation[0], Y: n.Translation[1], Z: n.Translation[2]}
+		q := math3d.Quat{X: n.Rotation[0], Y: n.Rotation[1], Z: n.Rotation[2], W: n.Rotation[3]}
+		if q.X == 0 && q.Y == 0 && q.Z == 0 && q.W == 0 {
+			q = math3d.QuatIdentity()
+		}
+		s := math3d.Vec3{X: 1, Y: 1, Z: 1}
+		if len(n.Scale) == 3 {
+			s = math3d.Vec3{X: n.Scale[0], Y: n.Scale[1], Z: n.Scale[2]}
+		}
+		return math3d.TRS(t, q, s)
+	}
+
+	var walk func(ni int, parent math3d.Mat4)
+	walk = func(ni int, parent math3d.Mat4) {
+		if ni < 0 || ni >= len(doc.Nodes) {
+			return
+		}
+		world := parent.Mul(nodeMatrix(ni))
+		n := doc.Nodes[ni]
+		if n.Mesh != nil && *n.Mesh >= 0 && *n.Mesh < len(out.Meshes) {
+			sm := out.Meshes[*n.Mesh]
+			if len(sm.Primitives) > 0 {
+				wmin := math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32}
+				wmax := math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32}
+				for _, p := range sm.Primitives {
+					pmin, pmax := transformAABB(world, p.LocalMin, p.LocalMax)
+					if pmin.X < wmin.X {
+						wmin.X = pmin.X
+					}
+					if pmin.Y < wmin.Y {
+						wmin.Y = pmin.Y
+					}
+					if pmin.Z < wmin.Z {
+						wmin.Z = pmin.Z
+					}
+					if pmax.X > wmax.X {
+						wmax.X = pmax.X
+					}
+					if pmax.Y > wmax.Y {
+						wmax.Y = pmax.Y
+					}
+					if pmax.Z > wmax.Z {
+						wmax.Z = pmax.Z
+					}
+				}
+				out.Instances = append(out.Instances, streetInstance{
+					MeshID:   *n.Mesh,
+					World:    world,
+					WorldMin: wmin,
+					WorldMax: wmax,
+				})
+			}
+		}
+		for _, ch := range n.Children {
+			walk(ch, world)
+		}
+	}
+
+	if len(doc.Scenes) > 0 {
+		scIdx := doc.Scene
+		if scIdx < 0 || scIdx >= len(doc.Scenes) {
+			scIdx = 0
+		}
+		for _, root := range doc.Scenes[scIdx].Nodes {
+			walk(root, math3d.Mat4Identity())
+		}
+	}
+
+	return out, nil
+}
+
+func transformAABB(m math3d.Mat4, lmin, lmax math3d.Vec3) (math3d.Vec3, math3d.Vec3) {
+	corners := [8]math3d.Vec3{
+		{X: lmin.X, Y: lmin.Y, Z: lmin.Z},
+		{X: lmax.X, Y: lmin.Y, Z: lmin.Z},
+		{X: lmin.X, Y: lmax.Y, Z: lmin.Z},
+		{X: lmax.X, Y: lmax.Y, Z: lmin.Z},
+		{X: lmin.X, Y: lmin.Y, Z: lmax.Z},
+		{X: lmax.X, Y: lmin.Y, Z: lmax.Z},
+		{X: lmin.X, Y: lmax.Y, Z: lmax.Z},
+		{X: lmax.X, Y: lmax.Y, Z: lmax.Z},
+	}
+	first := m.TransformPoint(corners[0])
+	omin, omax := first, first
+	for _, c := range corners[1:] {
+		p := m.TransformPoint(c)
+		if p.X < omin.X {
+			omin.X = p.X
+		}
+		if p.Y < omin.Y {
+			omin.Y = p.Y
+		}
+		if p.Z < omin.Z {
+			omin.Z = p.Z
+		}
+		if p.X > omax.X {
+			omax.X = p.X
+		}
+		if p.Y > omax.Y {
+			omax.Y = p.Y
+		}
+		if p.Z > omax.Z {
+			omax.Z = p.Z
+		}
+	}
+	return omin, omax
+}
