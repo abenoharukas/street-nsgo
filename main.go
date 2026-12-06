@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/nsgo-dev/game/pkg/math3d"
+	"github.com/nsgo-dev/game/pkg/render3d"
 	"github.com/nsgo-dev/game/pkg/scene3d"
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
@@ -117,6 +118,8 @@ func Root(cx *core.Scope) core.Node {
 	hourSig := core.NewSignal(cx, 17.5)
 	exposureSig := core.NewSignal(cx, 1.02)
 	fogSig := core.NewSignal(cx, true)
+	shadowsSig := core.NewSignal(cx, true)
+	postFXSig := core.NewSignal(cx, true)
 	fpsSig := core.NewSignal(cx, 0.0)
 	statusSig := core.NewSignal(cx, "Loading street + The Stack GLB...")
 	statsSig := core.NewSignal(cx, "—")
@@ -151,7 +154,7 @@ func Root(cx *core.Scope) core.Node {
 	}
 	applyTimePreset := func(hour float64) {
 		hourSig.Set(hour)
-		exposureSig.Set(sampleAtmosphere(hour).exposure)
+		exposureSig.Set(render3d.SampleAtmosphere(hour).Exposure)
 	}
 
 	cx.OnKey("1", setWalk)
@@ -317,7 +320,7 @@ func Root(cx *core.Scope) core.Node {
 							},
 							core.Dynamic(func(*core.Scope) core.Node {
 								cur := hourSig.Get()
-								btn := func(p timePreset) core.Node {
+								btn := func(p render3d.AtmospherePreset) core.Node {
 									variant := ui.ButtonSecondary
 									if math.Abs(cur-p.Hour) < 0.45 {
 										variant = ui.ButtonPrimary
@@ -376,6 +379,20 @@ func Root(cx *core.Scope) core.Node {
 								Value:    exposureSig.Get,
 								OnChange: exposureSig.Set,
 							},
+						},
+					},
+					core.View{
+						Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
+						Children: []core.Node{
+							core.Text{Content: "CSM Shadows", Style: core.Style{FontSize: 12, Color: textPrimary}},
+							ui.Switch{Label: "CSM Shadows", Size: ui.SizeSmall, Checked: shadowsSig.Get, OnChange: shadowsSig.Set},
+						},
+					},
+					core.View{
+						Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
+						Children: []core.Node{
+							core.Text{Content: "SSAO + Bloom", Style: core.Style{FontSize: 12, Color: textPrimary}},
+							ui.Switch{Label: "SSAO + Bloom", Size: ui.SizeSmall, Checked: postFXSig.Get, OnChange: postFXSig.Set},
 						},
 					},
 					core.View{
@@ -499,7 +516,7 @@ func Root(cx *core.Scope) core.Node {
 				h = 1
 			}
 			c := cam.camera(float32(w) / float32(h))
-			renderer.Draw(f, c, hourSig.Get(), float32(exposureSig.Get()), fogSig.Get())
+			renderer.Draw(f, c, hourSig.Get(), float32(exposureSig.Get()), fogSig.Get(), shadowsSig.Get(), postFXSig.Get())
 
 			frameTick++
 			if frameTick%15 == 0 {

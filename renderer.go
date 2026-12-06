@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -20,7 +19,7 @@ const (
 	baseColorGroup = render3d.PBRDrawGroup + 1
 )
 
-const streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + `
+var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + `
 struct PBRDrawUniform {
 	model: mat4x4<f32>,
 	normal_matrix: mat4x4<f32>,
@@ -30,27 +29,11 @@ struct PBRDrawUniform {
 	visibility: vec4<u32>,
 }
 
-struct StreetEnvUniform {
-	fog_color: vec4<f32>,    // rgb = fog color, w = night_glow
-	params: vec4<f32>,       // x = fog_near, y = fog_far, z = exposure, w = fog_enabled
-	sky_zenith: vec4<f32>,   // rgb = zenith, w = env_intensity
-	sky_mid: vec4<f32>,      // rgb = mid sky, w = hemi_intensity
-	sky_horizon: vec4<f32>,  // rgb = horizon, w = 0
-	glow_color: vec4<f32>,   // rgb = horizon sun glow, w = glow_strength
-	hemi_sky: vec4<f32>,     // rgb = hemisphere sky color
-	hemi_ground: vec4<f32>,  // rgb = hemisphere ground color
-	sun_dir: vec4<f32>,      // xyz = unit dir toward sun/moon, w = sun_disc
-	cam_fwd: vec4<f32>,      // xyz = camera forward
-	cam_right: vec4<f32>,    // xyz = camera right * tan(fov/2) * aspect
-	cam_up: vec4<f32>,       // xyz = camera up * tan(fov/2)
-}
-
 @group(2) @binding(0) var<uniform> pbr_draw: PBRDrawUniform;
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;
-@group(3) @binding(2) var<uniform> env: StreetEnvUniform;
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
-
+` + render3d.AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -74,77 +57,9 @@ fn vs_main(in: VertexIn) -> VertexOut {
 	out.uv = in.uv;
 	return out;
 }
-
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-	let a = 2.51;
-	let b = 0.03;
-	let c = 2.43;
-	let d = 0.59;
-	let e = 0.14;
-	return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
-}
-
-fn sample_sky_dir(dir: vec3<f32>) -> vec3<f32> {
-	let d = normalize(dir);
-	let y = d.y;
-	var col: vec3<f32>;
-	if (y >= 0.0) {
-		let t_mid = smoothstep(0.0, 0.24, y);
-		let t_zen = smoothstep(0.18, 0.82, y);
-		col = mix(env.sky_horizon.rgb, env.sky_mid.rgb, t_mid);
-		col = mix(col, env.sky_zenith.rgb, t_zen);
-	} else {
-		let t_gnd = smoothstep(0.0, 0.45, -y);
-		col = mix(env.sky_horizon.rgb * 0.72, env.hemi_ground.rgb * 0.6, t_gnd);
-	}
-	let sun_d = normalize(env.sun_dir.xyz);
-	let cos_s = max(dot(d, sun_d), 0.0);
-	let horizon_band = exp(-abs(y) * 5.0);
-	let mie_wide = pow(cos_s, 4.0) * (0.28 + 0.55 * horizon_band) * env.glow_color.w;
-	let mie_tight = pow(cos_s, 36.0) * 0.65 * env.glow_color.w;
-	col = col + env.glow_color.rgb * (mie_wide + mie_tight);
-	return col;
-}
-
-fn eval_env_ibl(n_in: vec3<f32>, v: vec3<f32>, base_color: vec3<f32>, metallic: f32, roughness: f32) -> vec3<f32> {
-	let n = normalize(n_in);
-	let m = clamp(metallic, 0.0, 1.0);
-	let r = clamp(roughness, 0.06, 1.0);
-	let ndotv = max(dot(n, v), 0.001);
-
-	// Hemisphere sky/ground diffuse bounce with subtle upward-facing AO contrast.
-	let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-	let hemi_col = mix(env.hemi_ground.rgb, env.hemi_sky.rgb, hemi_t);
-	let kd = (1.0 - m) * (0.72 + 0.28 * hemi_t);
-	let diff_ibl = hemi_col * base_color * kd * env.sky_mid.w;
-
-	// Procedural sky-dome specular reflection + sun lobe.
-	let refl = reflect(-v, n);
-	let f0 = mix(vec3<f32>(0.04, 0.04, 0.04), base_color, m);
-	let one_minus_v = clamp(1.0 - ndotv, 0.0, 1.0);
-	let fresnel_pow = one_minus_v * one_minus_v * one_minus_v * one_minus_v * one_minus_v;
-	let max_f = max(vec3<f32>(1.0 - r, 1.0 - r, 1.0 - r), f0);
-	let fresnel = f0 + (max_f - f0) * fresnel_pow;
-	let sky_refl = mix(sample_sky_dir(refl), hemi_col, r * r * 0.72);
-	let spec_ibl = sky_refl * fresnel * env.sky_zenith.w * (1.0 - r * 0.55);
-
-	return diff_ibl + spec_ibl;
-}
-
-fn apply_aerial_fog(lit: vec3<f32>, dist: f32, view_dir: vec3<f32>) -> vec3<f32> {
-	if (env.params.w <= 0.5) {
-		return lit;
-	}
-	let fog_t = clamp((dist - env.params.x) / max(env.params.y - env.params.x, 1.0), 0.0, 0.86);
-	let ray = -view_dir;
-	let sun_d = normalize(env.sun_dir.xyz);
-	let scatter = pow(max(dot(ray, sun_d), 0.0), 5.0) * 0.45 * env.glow_color.w;
-	let fog_col = env.fog_color.rgb + env.glow_color.rgb * scatter;
-	return mix(lit, fog_col, fog_t);
-}
 `
 
-const streetShaderWGSL = streetShaderCommonWGSL + `
+var streetShaderWGSL = streetShaderCommonWGSL + `
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
@@ -156,31 +71,36 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
 	let dist = length(to_eye);
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
+	let shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
 
-	var lit = shade_pbr(
+	var lit = shade_pbr_shadowed(
 		in.world_pos,
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) + eval_env_ibl(
+		shadow_vis,
+	) + eval_hemisphere_ibl(
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) + pbr_draw.emissive.rgb * em_texel.rgb * env.fog_color.w;
+	) + pbr_draw.emissive.rgb * em_texel.rgb * atmo.fog_color.w;
 
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
-	let mapped = aces_tonemap(lit * env.params.z);
-	return vec4<f32>(linear_to_srgb(mapped), 1.0);
+	let mapped = aces_tonemap(lit * atmo.params.z);
+	let srgb = linear_to_srgb(mapped);
+	// Preserve mild HDR energy above 1.0 on bright emissive/sunlit highlights so PostStack3D Bloom picks them up cleanly.
+	let hdr_boost = max(lit * atmo.params.z - vec3<f32>(1.15, 1.15, 1.15), vec3<f32>(0.0, 0.0, 0.0)) * 0.22;
+	return vec4<f32>(srgb + hdr_boost, 1.0);
 }
 `
 
 // streetAlphaShaderWGSL renders standard alpha-blended PBR surfaces (e.g. curtain wall glass).
-const streetAlphaShaderWGSL = streetShaderCommonWGSL + `
+var streetAlphaShaderWGSL = streetShaderCommonWGSL + `
 @fragment
 fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
@@ -193,32 +113,34 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
 	let dist = length(to_eye);
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
+	let shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
 
-	var lit = shade_pbr(
+	var lit = shade_pbr_shadowed(
 		in.world_pos,
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) + eval_env_ibl(
+		shadow_vis,
+	) + eval_hemisphere_ibl(
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) + pbr_draw.emissive.rgb * em_texel.rgb * env.fog_color.w;
+	) + pbr_draw.emissive.rgb * em_texel.rgb * atmo.fog_color.w;
 
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
-	let mapped = aces_tonemap(lit * env.params.z);
+	let mapped = aces_tonemap(lit * atmo.params.z);
 	return vec4<f32>(linear_to_srgb(mapped), alpha);
 }
 `
 
 // streetBlendShaderWGSL is compiled as a separate ShaderModule because NSGo's shaderir
 // binds a single fragment entry point per module.
-const streetBlendShaderWGSL = streetShaderCommonWGSL + `
+var streetBlendShaderWGSL = streetShaderCommonWGSL + `
 @fragment
 fn fs_blend(in: VertexOut) -> @location(0) vec4<f32> {
 	let radial_d = length(in.uv - vec2<f32>(0.5, 0.5)) * 2.0;
@@ -231,96 +153,21 @@ fn fs_blend(in: VertexOut) -> @location(0) vec4<f32> {
 	}
 	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
 	let glow = pbr_draw.emissive.rgb * em_texel.rgb + pbr_draw.base_color.rgb * texel.rgb * 0.65;
-	let mapped = aces_tonemap(glow * env.params.z * 0.65);
+	let mapped = aces_tonemap(glow * atmo.params.z * 0.65);
 
 	let edge = clamp(1.0 - radial_d, 0.0, 1.0);
 	let radial_falloff = edge * edge * (3.0 - 2.0 * edge);
-	let night_scale = clamp((env.fog_color.w - 0.14) / 0.86, 0.0, 1.15);
+	let night_scale = clamp((atmo.fog_color.w - 0.14) / 0.86, 0.0, 1.15);
 	var falloff = texel.a * texel.a * radial_falloff * 0.55 * night_scale;
 	if (falloff <= 0.002) {
 		discard;
 	}
-	if (env.params.w > 0.5) {
+	if (atmo.params.w > 0.5) {
 		let dist = length(camera.eye.xyz - in.world_pos * camera.eye.w);
-		let fog_t = clamp((dist - env.params.x) / max(env.params.y - env.params.x, 1.0), 0.0, 0.85);
+		let fog_t = clamp((dist - atmo.params.x) / max(atmo.params.y - atmo.params.x, 1.0), 0.0, 0.85);
 		falloff = falloff * (1.0 - fog_t);
 	}
 	return vec4<f32>(linear_to_srgb(mapped), falloff);
-}
-`
-
-const skyShaderWGSL = `
-struct SkyUniform {
-	fog_color: vec4<f32>,
-	params: vec4<f32>,
-	sky_zenith: vec4<f32>,
-	sky_mid: vec4<f32>,
-	sky_horizon: vec4<f32>,
-	glow_color: vec4<f32>,
-	hemi_sky: vec4<f32>,
-	hemi_ground: vec4<f32>,
-	sun_dir: vec4<f32>,
-	cam_fwd: vec4<f32>,
-	cam_right: vec4<f32>,
-	cam_up: vec4<f32>,
-}
-
-@group(0) @binding(0) var<uniform> env: SkyUniform;
-
-struct SkyOut {
-	@builtin(position) clip: vec4<f32>,
-	@location(0) ndc: vec2<f32>,
-}
-
-@vertex
-fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
-	var pos = vec2<f32>(-1.0, -1.0);
-	if (vid == 1u) {
-		pos = vec2<f32>(3.0, -1.0);
-	} else if (vid == 2u) {
-		pos = vec2<f32>(-1.0, 3.0);
-	}
-	var out: SkyOut;
-	out.clip = vec4<f32>(pos, 0.9999, 1.0);
-	out.ndc = pos;
-	return out;
-}
-
-fn sky_aces(x: vec3<f32>) -> vec3<f32> {
-	let a = 2.51;
-	let b = 0.03;
-	let c = 2.43;
-	let d = 0.59;
-	let e = 0.14;
-	return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
-}
-
-@fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
-	let rd = normalize(env.cam_fwd.xyz + env.cam_right.xyz * in.ndc.x + env.cam_up.xyz * in.ndc.y);
-	let y = rd.y;
-	var col: vec3<f32>;
-	if (y >= 0.0) {
-		let t_mid = smoothstep(0.0, 0.22, y);
-		let t_zen = smoothstep(0.16, 0.78, y);
-		col = mix(env.sky_horizon.rgb, env.sky_mid.rgb, t_mid);
-		col = mix(col, env.sky_zenith.rgb, t_zen);
-	} else {
-		let t_gnd = smoothstep(0.0, 0.35, -y);
-		col = mix(env.sky_horizon.rgb, env.fog_color.rgb * 0.75, t_gnd);
-	}
-
-	let sun_d = normalize(env.sun_dir.xyz);
-	let cos_s = max(dot(rd, sun_d), 0.0);
-	let horizon_band = exp(-abs(y) * 5.5);
-	let wide_glow = pow(cos_s, 3.5) * (0.25 + 0.65 * horizon_band) * env.glow_color.w;
-	let tight_glow = pow(cos_s, 48.0) * 1.1 * env.glow_color.w;
-	let disc = smoothstep(0.9991, 0.9997, cos_s) * 4.5 * env.sun_dir.w;
-	col = col + env.glow_color.rgb * (wide_glow + tight_glow) + vec3<f32>(1.0, 0.96, 0.88) * disc;
-
-	let mapped = sky_aces(col * max(env.params.z * 0.92, 0.55));
-	let srgb = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-	return vec4<f32>(srgb, 1.0);
 }
 `
 
@@ -340,8 +187,10 @@ type gpuDrawable struct {
 	mesh      *render3d.GPUMesh
 	texGroup  *gpu.BindGroup
 	draw      *render3d.PBRDrawBuffer
+	world     math3d.Mat4
 	worldMin  math3d.Vec3
 	worldMax  math3d.Vec3
+	diagSize  float32
 	blendKind uint8
 }
 
@@ -350,22 +199,23 @@ type texPairKey struct {
 	em   int
 }
 
-// Renderer manages NSGo render3d resources and progressive upload for the street scene.
+// Renderer manages NSGo render3d resources (CSM shadows, SkyDome, PostStack3D SSAO+Bloom)
+// and progressive GPU upload for the street scene.
 type Renderer struct {
 	cx  *core.Scope
 	dev *gpu.Device
 
 	camBuf     *render3d.CameraBuffer
 	lights     *render3d.GPULightBuffer
+	skyDome    *render3d.SkyDome
+	csm        *render3d.CascadedShadowMap
+	csmCfg     render3d.CSMConfig
+	post       *render3d.PostStack3D
 	drawLayout *gpu.BindGroupLayout
 	texLayout  *gpu.BindGroupLayout
-	skyLayout  *gpu.BindGroupLayout
-	skyBG      *gpu.BindGroup
-	envBuf     *gpu.Buffer
 	pipe       *gpu.Pipeline
 	alphaPipe  *gpu.Pipeline
 	blendPipe  *gpu.Pipeline
-	skyPipe    *gpu.Pipeline
 
 	sampler  *render3d.GPUSampler
 	whiteTex *render3d.GPUTexture
@@ -428,45 +278,80 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("draw layout: %w", err)
 	}
 
-	const envUniformSize = 192
-	r.envBuf, err = dev.CreateBuffer(cx, gpu.BufferDesc{
-		Label:    "street.env_buf",
-		Usage:    gpu.UsageUniform,
-		Size:     envUniformSize,
-		Retained: true,
+	// Offscreen HDR + Depth post-processing stack (SSAO + Bloom).
+	ssaoCfg := render3d.DefaultSSAOConfig()
+	ssaoCfg.Radius = 1.8
+	ssaoCfg.Bias = 0.05
+	ssaoCfg.Intensity = 1.45
+	ssaoCfg.Power = 1.6
+	ssaoCfg.SampleCount = 12
+	ssaoCfg.BlurRadius = 2
+	ssaoCfg.DepthThreshold = 0.5
+	ssaoCfg.Near = 1.0
+	ssaoCfg.Far = 6000.0
+
+	bloomCfg := render3d.DefaultBloomConfig()
+	bloomCfg.Threshold = 0.85
+	bloomCfg.SoftKnee = 0.45
+	bloomCfg.Intensity = 0.36
+	bloomCfg.Radius = 1.8
+	bloomCfg.BlurPasses = 4
+	bloomCfg.HalfRes = true
+
+	r.post, err = render3d.NewPostStack3D(cx, dev, render3d.PostStack3DOptions{
+		Label:        "street.post",
+		Width:        1280,
+		Height:       820,
+		ColorFormat:  gpu.FormatRGBA16Float,
+		DepthFormat:  gpu.FormatDepth32Float,
+		OutputFormat: dev.SurfaceFormat(),
+		Retained:     true,
+		EnableSSAO:   true,
+		SSAO:         ssaoCfg,
+		EnableBloom:  true,
+		Bloom:        bloomCfg,
 	})
 	if err != nil {
-		return fmt.Errorf("env buffer: %w", err)
+		return fmt.Errorf("post stack: %w", err)
 	}
 
-	r.skyLayout, err = dev.CreateBindGroupLayoutDesc(cx, gpu.BindGroupLayoutDesc{
-		Label: "street.sky_layout",
-		Entries: []gpu.BindGroupLayoutEntry{
-			{Binding: 0, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
-		},
-		Retained: true,
-	})
+	// Cascaded shadow maps for real directional sun/moon shadows.
+	r.csmCfg = render3d.DefaultCSMConfig()
+	r.csmCfg.Label = "street.csm"
+	r.csmCfg.CascadeCount = 4
+	r.csmCfg.Resolution = 1024
+	r.csmCfg.MaxShadowDistance = 480
+	r.csmCfg.DepthBias = 0.0012
+	r.csmCfg.NormalBias = 0.12
+	r.csmCfg.CasterPadding = 180
+	r.csmCfg.MaxCasters = 8192
+	r.csmCfg.Retained = true
+	r.csm, err = render3d.NewCascadedShadowMap(cx, dev, r.csmCfg)
 	if err != nil {
-		return fmt.Errorf("sky layout: %w", err)
+		return fmt.Errorf("csm: %w", err)
 	}
-	r.skyBG, err = dev.CreateBindGroupDesc(cx, gpu.BindGroupDesc{
-		Label:  "street.sky_bg",
-		Layout: r.skyLayout,
-		Entries: []gpu.BindGroupEntry{
-			{Binding: 0, Buffer: r.envBuf, Size: envUniformSize},
-		},
+
+	// Reusable procedural 3D sky dome & shared atmosphere uniform buffer.
+	r.skyDome, err = render3d.NewSkyDome(cx, dev, render3d.SkyDomeOptions{
+		Label:       "street.sky",
+		ColorFormat: r.post.ColorFormat(),
+		DepthFormat: r.post.DepthFormat(),
+		Retained:    true,
 	})
 	if err != nil {
-		return fmt.Errorf("sky bind group: %w", err)
+		return fmt.Errorf("sky dome: %w", err)
 	}
 
 	r.texLayout, err = dev.CreateBindGroupLayoutDesc(cx, gpu.BindGroupLayoutDesc{
-		Label: "street.tex_env",
+		Label: "street.tex_env_csm",
 		Entries: []gpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
 			{Binding: 1, Visibility: gpu.StageFragment, Type: gpu.BindingSampler},
 			{Binding: 2, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
 			{Binding: 3, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 4, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
+			{Binding: 5, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 6, Visibility: gpu.StageFragment, Type: gpu.BindingComparisonSampler},
 		},
 		Retained: true,
 	})
@@ -498,39 +383,15 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Entries: []gpu.BindGroupEntry{
 			{Binding: 0, Texture: r.whiteTex.Texture()},
 			{Binding: 1, Sampler: r.sampler.Sampler()},
-			{Binding: 2, Buffer: r.envBuf, Size: 192},
+			{Binding: 2, Buffer: r.skyDome.Buffer(), Size: render3d.AtmosphereUniformSize},
 			{Binding: 3, Texture: r.whiteTex.Texture()},
+			{Binding: 4, Buffer: r.csm.UniformBuffer(), Size: render3d.CSMUniformSize},
+			{Binding: 5, Texture: r.csm.DepthTexture()},
+			{Binding: 6, Sampler: r.csm.Sampler()},
 		},
 	})
 	if err != nil {
 		return fmt.Errorf("white bind group: %w", err)
-	}
-
-	skyMod, err := gpu.CompileWGSL(skyShaderWGSL)
-	if err != nil {
-		return fmt.Errorf("compile sky wgsl: %w", err)
-	}
-	r.skyPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
-		Label:    "street.sky",
-		Layouts:  []*gpu.BindGroupLayout{r.skyLayout},
-		Vertex:   gpu.ShaderStage{Module: skyMod, EntryPoint: "vs_sky"},
-		Fragment: gpu.ShaderStage{Module: skyMod, EntryPoint: "fs_sky"},
-		Primitive: gpu.PrimitiveState{
-			Topology: gpu.TopologyTriangleList,
-			CullMode: gpu.CullNone,
-		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth24Plus,
-			DepthWrite:   false,
-			DepthCompare: gpu.CompareAlways,
-		},
-		Targets: []gpu.ColorTargetState{{
-			Format:    dev.SurfaceFormat(),
-			WriteMask: gpu.ColorWriteAll,
-		}},
-	})
-	if err != nil {
-		return fmt.Errorf("create sky pipeline: %w", err)
 	}
 
 	mod, err := gpu.CompileWGSL(streetShaderWGSL)
@@ -551,6 +412,9 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	layouts[render3d.PBRDrawGroup] = r.drawLayout
 	layouts[baseColorGroup] = r.texLayout
 
+	sceneColorFmt := r.post.ColorFormat()
+	sceneDepthFmt := r.post.DepthFormat()
+
 	r.pipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.lit_pbr",
 		Layouts:       layouts,
@@ -563,12 +427,12 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			CullMode:  gpu.CullNone,
 		},
 		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth24Plus,
+			Format:       sceneDepthFmt,
 			DepthWrite:   true,
 			DepthCompare: gpu.CompareLess,
 		},
 		Targets: []gpu.ColorTargetState{{
-			Format:    dev.SurfaceFormat(),
+			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
 		}},
 	})
@@ -587,12 +451,12 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			CullMode:  gpu.CullNone,
 		},
 		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth24Plus,
+			Format:       sceneDepthFmt,
 			DepthWrite:   false,
 			DepthCompare: gpu.CompareLessEqual,
 		},
 		Targets: []gpu.ColorTargetState{{
-			Format:    dev.SurfaceFormat(),
+			Format:    sceneColorFmt,
 			Blend:     gpu.BlendAlpha(),
 			WriteMask: gpu.ColorWriteAll,
 		}},
@@ -612,12 +476,12 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			CullMode:  gpu.CullNone,
 		},
 		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth24Plus,
+			Format:       sceneDepthFmt,
 			DepthWrite:   false,
 			DepthCompare: gpu.CompareLessEqual,
 		},
 		Targets: []gpu.ColorTargetState{{
-			Format:    dev.SurfaceFormat(),
+			Format:    sceneColorFmt,
 			Blend:     gpu.BlendAdditive(),
 			WriteMask: gpu.ColorWriteAll,
 		}},
@@ -772,8 +636,11 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 							Entries: []gpu.BindGroupEntry{
 								{Binding: 0, Texture: baseT},
 								{Binding: 1, Sampler: r.sampler.Sampler()},
-								{Binding: 2, Buffer: r.envBuf, Size: 192},
+								{Binding: 2, Buffer: r.skyDome.Buffer(), Size: render3d.AtmosphereUniformSize},
 								{Binding: 3, Texture: emT},
+								{Binding: 4, Buffer: r.csm.UniformBuffer(), Size: render3d.CSMUniformSize},
+								{Binding: 5, Texture: r.csm.DepthTexture()},
+								{Binding: 6, Sampler: r.csm.Sampler()},
 							},
 						}); err != nil {
 							fmt.Printf("CreateBindGroupDesc pair_%d_%d err: %v\n", key.base, key.em, err)
@@ -826,8 +693,10 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				mesh:      up.mesh,
 				texGroup:  up.texGroup,
 				draw:      db,
+				world:     inst.World,
 				worldMin:  inst.WorldMin,
 				worldMax:  inst.WorldMax,
+				diagSize:  inst.WorldMax.Sub(inst.WorldMin).Len(),
 				blendKind: blendKind,
 			})
 		}
@@ -845,10 +714,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	return float64(cur) / float64(total), false
 }
 
-// Draw renders the 3D sky dome and visible street drawables using frustum culling,
-// 24-hour atmosphere lighting, and nearest-16 point lights.
-func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, exposure float32, fogEnabled bool) {
-	if r.pipe == nil || !r.pipe.Valid() || frame == nil {
+// Draw renders CSM shadows, the 3D sky dome, visible street drawables, and PostStack3D (SSAO + Bloom).
+func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, exposure float32, fogEnabled, shadowsEnabled, postFXEnabled bool) {
+	if r.pipe == nil || !r.pipe.Valid() || frame == nil || r.post == nil || !r.post.Valid() {
 		return
 	}
 	w, h := frame.Size()
@@ -856,19 +724,26 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	if w > 0 && h > 0 {
 		cam.SetViewport(float32(w), float32(h))
 		aspect = float32(w) / float32(h)
+		if uint32(w) != r.post.Width() || uint32(h) != r.post.Height() {
+			_ = r.post.Resize(r.dev, uint32(w), uint32(h))
+		}
 	}
+	_ = r.post.SetCamera(&cam)
+	_ = r.post.SetSSAO(postFXEnabled, render3d.SSAOConfig{})
+	_ = r.post.SetBloom(postFXEnabled, render3d.BloomConfig{})
 
 	r.camBuf.WriteCamera(&cam)
 
-	atmo := sampleAtmosphere(hour)
+	atmo := render3d.SampleAtmosphere(hour)
+	lightDir := atmo.SunDir.Scale(-1)
 
 	// Build dynamic directional light (sun or moon) and scaled nearest-16 point lights.
 	// Ambient is set to 0 because fs_main/fs_alpha compute hemisphere diffuse + sky-IBL specular.
 	rig := render3d.LightRig{
 		Directional: []render3d.DirectionalLight{{
-			Direction: atmo.sunDir.Scale(-1),
-			Color:     atmo.sunColor,
-			Intensity: atmo.sunIntensity,
+			Direction: lightDir,
+			Color:     atmo.SunColor,
+			Intensity: atmo.SunIntensity,
 		}},
 	}
 	if len(r.allPoints) > 0 {
@@ -884,7 +759,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		sort.Slice(dists, func(i, j int) bool { return dists[i].dist < dists[j].dist })
 		n := min(len(dists), render3d.MaxPointLights)
 		rig.Point = make([]render3d.PointLight, n)
-		ptScale := clamp01((atmo.nightGlow - 0.14) / 0.86)
+		ptScale := clamp01((atmo.NightGlow - 0.14) / 0.86)
 		for i := range n {
 			pt := r.allPoints[dists[i].idx]
 			pt.Intensity *= ptScale * 1.15
@@ -893,60 +768,49 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	}
 	_ = r.lights.Update(r.dev, rig)
 
-	// Extract camera world basis vectors for the 3D sky dome.
-	view := cam.ViewMatrix()
-	camRight := math3d.Vec3{X: view[0], Y: view[4], Z: view[8]}.Norm()
-	camUp := math3d.Vec3{X: view[1], Y: view[5], Z: view[9]}.Norm()
-	camFwd := math3d.Vec3{X: -view[2], Y: -view[6], Z: -view[10]}.Norm()
-	tanHalfFov := float32(math.Tan(float64(cam.Projection.FOVY) * 0.5))
-	if tanHalfFov <= 0.01 {
-		tanHalfFov = float32(math.Tan(52.0 * math.Pi / 360.0))
-	}
-	skyRight := camRight.Scale(tanHalfFov * aspect)
-	skyUp := camUp.Scale(tanHalfFov)
+	// Update shared 24h atmosphere & 3D sky dome uniform.
+	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled)
 
-	// Update atmosphere/fog/exposure/sky uniform (192 bytes = 48 float32s).
-	var envBytes [192]byte
-	fogFlag := float32(0)
-	if fogEnabled {
-		fogFlag = 1
+	// Render Cascaded Shadow Maps (4 cascades) before the main scene pass.
+	if r.csm != nil && r.csm.Valid() {
+		csmFrame := render3d.FitCascadesFromCamera(&cam, lightDir, r.csmCfg)
+		if r.csm.Update(r.dev, csmFrame) == nil {
+			for ci := range csmFrame.CascadeCount {
+				sp := r.csm.BeginCascadePass(frame, ci)
+				if sp == nil {
+					continue
+				}
+				if shadowsEnabled && r.uploadDone && len(r.drawables) > 0 {
+					cFrustum := math3d.FrustumFromMat4(csmFrame.Cascades[ci].LightViewProj)
+					var minSize float32
+					if ci == 2 {
+						minSize = 1.5
+					} else if ci >= 3 {
+						minSize = 4.5
+					}
+					for i := range r.drawables {
+						d := &r.drawables[i]
+						if d.blendKind == blendAdditive || d.diagSize < minSize {
+							continue
+						}
+						if !aabbInFrustum(cFrustum, d.worldMin, d.worldMax) {
+							continue
+						}
+						r.csm.DrawCaster(sp, d.mesh, d.world)
+					}
+				}
+				sp.End()
+			}
+		}
 	}
-	fogNear := r.fogNear
-	fogFar := r.fogFar
-	if fogFar <= fogNear {
-		fogNear = 180
-		fogFar = 1600
-	}
-	vals := [48]float32{
-		atmo.fogColor.X, atmo.fogColor.Y, atmo.fogColor.Z, atmo.nightGlow,
-		fogNear, fogFar, exposure, fogFlag,
-		atmo.zenith.X, atmo.zenith.Y, atmo.zenith.Z, atmo.envIntensity,
-		atmo.midSky.X, atmo.midSky.Y, atmo.midSky.Z, atmo.hemiIntensity,
-		atmo.horizon.X, atmo.horizon.Y, atmo.horizon.Z, 0,
-		atmo.glowColor.X, atmo.glowColor.Y, atmo.glowColor.Z, atmo.glowStrength,
-		atmo.hemiSky.X, atmo.hemiSky.Y, atmo.hemiSky.Z, 0,
-		atmo.hemiGround.X, atmo.hemiGround.Y, atmo.hemiGround.Z, 0,
-		atmo.sunDir.X, atmo.sunDir.Y, atmo.sunDir.Z, atmo.sunDisc,
-		camFwd.X, camFwd.Y, camFwd.Z, 0,
-		skyRight.X, skyRight.Y, skyRight.Z, 0,
-		skyUp.X, skyUp.Y, skyUp.Z, 0,
-	}
-	for i, v := range vals {
-		binary.LittleEndian.PutUint32(envBytes[i*4:(i+1)*4], math.Float32bits(v))
-	}
-	r.dev.WriteBuffer(r.envBuf, 0, envBytes[:])
 
-	pass := frame.BeginRenderPass(gpu.RenderPassDesc{
-		Label: "street.forward",
-	})
-	pass.ClearColor(r.skyColor)
-	pass.ClearDepth(1)
-
-	if r.skyPipe != nil && r.skyPipe.Valid() {
-		pass.SetPipeline(r.skyPipe)
-		pass.SetBindGroup(0, r.skyBG)
-		pass.Draw(3, 0)
+	// Render main 3D scene into PostStack3D's HDR color + Depth32Float target.
+	pass := r.post.BeginScenePass(frame, r.skyColor)
+	if pass == nil {
+		return
 	}
+
+	r.skyDome.Draw(pass)
 
 	if r.uploadDone && len(r.drawables) > 0 {
 		pass.SetPipeline(r.pipe)
@@ -1004,6 +868,11 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	}
 
 	pass.End()
+
+	// Run SSAO -> Bloom and write final image to the swapchain.
+	if err := r.post.ApplyScene(r.dev, frame, nil); err != nil {
+		fmt.Printf("post ApplyScene err: %v\n", err)
+	}
 }
 
 func aabbInFrustum(f math3d.Frustum, bmin, bmax math3d.Vec3) bool {
