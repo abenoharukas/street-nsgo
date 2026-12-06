@@ -130,7 +130,7 @@ func Root(cx *core.Scope) core.Node {
 
 	// Parse the GLBs off the UI/render goroutine so the window opens immediately.
 	go func() {
-		sc, err := loadStreetGLB(resolveStreetGLBPath(), defaultTowerGLBPath, defaultSceneJSONPath)
+		sc, err := loadStreetGLB(defaultGLBPath, defaultTowerGLBPath, defaultSceneJSONPath)
 		if err != nil {
 			msg := err.Error()
 			loadErr.Store(&msg)
