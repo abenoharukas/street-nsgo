@@ -219,6 +219,14 @@ type texPairKey struct {
 	em   int
 }
 
+type occluderCell struct {
+	occ      render3d.Occluder
+	center   math3d.Vec3
+	worldMin math3d.Vec3
+	worldMax math3d.Vec3
+	triCount int
+}
+
 // Renderer manages NSGo render3d resources (CSM shadows, SkyDome, PostStack3D SSAO+Bloom, StaticShadowGrid)
 // and progressive GPU upload for the street scene.
 type Renderer struct {
@@ -248,22 +256,28 @@ type Renderer struct {
 	meshes     [][]uploadedPrimitive
 	drawables  []gpuDrawable
 	shadowGrid *render3d.StaticShadowGrid
+	occ        *render3d.OcclusionBuffer
+	occluders  []occluderCell
+	visOcc     []render3d.Occluder
 
 	// Dirty tracking for static-scene CSM reuse when camera & sun are stationary.
-	shadowReady     bool
-	shadowLogged    bool
-	lastShadowPos   math3d.Vec3
-	lastShadowFwd   math3d.Vec3
-	lastShadowHour  float64
-	lastShadowOn    bool
-	lastShadowDraws int
-	lastShadowTris  int
-	lastMainTris    int
-	lastFrameW      int
-	lastFrameH      int
-	lastCsmMs       float64
-	lastMainMs      float64
-	lastPostMs      float64
+	shadowReady       bool
+	shadowLogged      bool
+	lastShadowPos     math3d.Vec3
+	lastShadowFwd     math3d.Vec3
+	lastShadowHour    float64
+	lastShadowOn      bool
+	lastShadowDraws   int
+	lastShadowTris    int
+	lastMainTris      int
+	lastOccCulled     int
+	lastOccCulledTris int
+	lastOccMs         float64
+	lastFrameW        int
+	lastFrameH        int
+	lastCsmMs         float64
+	lastMainMs        float64
+	lastPostMs        float64
 
 	scene        *streetScene
 	nextTex      int
@@ -373,6 +387,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("csm: %w", err)
 	}
+	r.occ = render3d.NewOcclusionBuffer(256, 144)
 
 	// Reusable procedural 3D sky dome & shared atmosphere uniform buffer.
 	r.skyDome, err = NewSkyDome(cx, dev, SkyDomeOptions{
@@ -817,8 +832,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	if total == 0 || cur >= total {
 		r.uploadDone = true
 		r.buildMergedShadowCells(64.0)
-		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d texs, %d meshes\n",
-			len(r.drawables), r.shadowGrid.CellCount(), len(r.gpuTexs), len(r.meshes))
+		occTris := r.buildOccluders(64.0)
+		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d occluder cells (%d tris), %d texs, %d meshes\n",
+			len(r.drawables), r.shadowGrid.CellCount(), len(r.occluders), occTris, len(r.gpuTexs), len(r.meshes))
 		return 1, true
 	}
 	return float64(cur) / float64(total), false
@@ -879,6 +895,155 @@ func (r *Renderer) buildMergedShadowCells(cellSize float32) {
 	}
 	r.shadowGrid = grid
 	r.shadowReady = false
+}
+
+// materialIsOccluder selects solid opaque structural building materials (walls, facades, roofs, concrete)
+// while excluding glass, windows, foliage, fences, signs, vehicles, and ground planes so occlusion culling
+// never falsely hides visible shop interiors or street details.
+func materialIsOccluder(nameLower string) bool {
+	for _, kw := range []string{
+		"glass", "window", "halo", "glow",
+		"flower", "foliage", "hedge", "grass", "leaf",
+		"fence", "rail", "grate", "net", "wire", "cable", "rope",
+		"lantern", "sign", "banner", "awning", "canopy",
+		"car_", "kei_car", "tire", "wheel",
+		"lamp", "light", "pole", "post",
+		"curb", "tactile", "lane", "road", "asphalt", "sidewalk", "paver", "ground", "plaza", "lot_pad",
+	} {
+		if strings.Contains(nameLower, kw) {
+			return false
+		}
+	}
+	return true
+}
+
+// buildOccluders extracts large opaque structural triangles (>= 1.5 m²) into 64m×64m world-space
+// render3d.Occluder cells for conservative CPU Hi-Z occlusion culling.
+func (r *Renderer) buildOccluders(cellSize float32) int {
+	if r.scene == nil || cellSize <= 0 {
+		return 0
+	}
+	type occKey struct {
+		gx, gz      int32
+		doubleSided bool
+	}
+	type occAccum struct {
+		positions []math3d.Vec3
+		indices   []uint32
+		wmin      math3d.Vec3
+		wmax      math3d.Vec3
+	}
+	const minAreaSq = 9.0 // (2 * 1.5 m²)^2: skips tiny trim/bevels, keeps solid walls & roofs
+	invCell := 1.0 / float64(cellSize)
+	accum := make(map[occKey]*occAccum, 128)
+	totalTris := 0
+
+	for _, inst := range r.scene.Instances {
+		if inst.MeshID < 0 || inst.MeshID >= len(r.scene.Meshes) {
+			continue
+		}
+		sm := r.scene.Meshes[inst.MeshID]
+		for _, p := range sm.Primitives {
+			doubleSided := false
+			if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
+				mat := r.scene.Materials[p.MaterialID]
+				if mat.AlphaMode != "" && mat.AlphaMode != "OPAQUE" {
+					continue
+				}
+				if mat.PBR.Alpha < 0.99 {
+					continue
+				}
+				if !materialIsOccluder(strings.ToLower(mat.Name)) {
+					continue
+				}
+				doubleSided = mat.DoubleSide
+			}
+			pos := p.Mesh.Positions
+			idx := p.Mesh.Indices
+			if len(pos) < 3 {
+				continue
+			}
+			triCount := len(idx) / 3
+			if len(idx) == 0 {
+				triCount = len(pos) / 3
+			}
+			for t := range triCount {
+				var i0, i1, i2 uint32
+				if len(idx) > 0 {
+					i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+				} else {
+					i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+				}
+				if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+					continue
+				}
+				wp0 := inst.World.TransformPoint(pos[i0])
+				wp1 := inst.World.TransformPoint(pos[i1])
+				wp2 := inst.World.TransformPoint(pos[i2])
+				cross := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+				if cross.LenSq() < minAreaSq {
+					continue
+				}
+				cxp := float64(wp0.X+wp1.X+wp2.X) * (1.0 / 3.0)
+				czp := float64(wp0.Z+wp1.Z+wp2.Z) * (1.0 / 3.0)
+				key := occKey{
+					gx:          int32(math.Floor(cxp * invCell)),
+					gz:          int32(math.Floor(czp * invCell)),
+					doubleSided: doubleSided,
+				}
+				acc := accum[key]
+				if acc == nil {
+					acc = &occAccum{
+						wmin: math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32},
+						wmax: math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32},
+					}
+					accum[key] = acc
+				}
+				base := uint32(len(acc.positions))
+				acc.positions = append(acc.positions, wp0, wp1, wp2)
+				acc.indices = append(acc.indices, base, base+1, base+2)
+				for _, wp := range [3]math3d.Vec3{wp0, wp1, wp2} {
+					if wp.X < acc.wmin.X {
+						acc.wmin.X = wp.X
+					}
+					if wp.Y < acc.wmin.Y {
+						acc.wmin.Y = wp.Y
+					}
+					if wp.Z < acc.wmin.Z {
+						acc.wmin.Z = wp.Z
+					}
+					if wp.X > acc.wmax.X {
+						acc.wmax.X = wp.X
+					}
+					if wp.Y > acc.wmax.Y {
+						acc.wmax.Y = wp.Y
+					}
+					if wp.Z > acc.wmax.Z {
+						acc.wmax.Z = wp.Z
+					}
+				}
+				totalTris++
+			}
+		}
+	}
+
+	cells := make([]occluderCell, 0, len(accum))
+	for key, acc := range accum {
+		if len(acc.indices) == 0 {
+			continue
+		}
+		occ := render3d.OccluderFromMesh(acc.positions, acc.indices, math3d.Mat4Identity())
+		occ.DoubleSided = key.doubleSided
+		cells = append(cells, occluderCell{
+			occ:      occ,
+			center:   acc.wmin.Add(acc.wmax).Scale(0.5),
+			worldMin: acc.wmin,
+			worldMax: acc.wmax,
+			triCount: len(acc.indices) / 3,
+		})
+	}
+	r.occluders = cells
+	return totalTris
 }
 
 // Draw renders CSM shadows, the 3D sky dome, visible street drawables, and PostStack3D (SSAO + Bloom).
@@ -1013,9 +1178,36 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		r.lights.Bind(pass)
 
 		frustum := cam.Frustum()
+		viewProj := cam.ViewProj()
 		eye := cam.Pos
+
+		// Build conservative Hi-Z occlusion pyramid from visible nearby structural wall cells.
+		tOcc0 := time.Now()
+		occActive := false
+		if r.occ != nil && len(r.occluders) > 0 {
+			r.occ.Clear()
+			r.visOcc = r.visOcc[:0]
+			for i := range r.occluders {
+				oc := &r.occluders[i]
+				if !aabbInFrustum(frustum, oc.worldMin, oc.worldMax) {
+					continue
+				}
+				if oc.center.Sub(eye).LenSq() > 450.0*450.0 {
+					continue
+				}
+				r.visOcc = append(r.visOcc, oc.occ)
+			}
+			if len(r.visOcc) > 0 {
+				r.occ.Rasterize(viewProj, r.visOcc...)
+				r.occ.BuildPyramid()
+				occActive = true
+			}
+		}
+
 		drawn := 0
 		mainTris := 0
+		occCulled := 0
+		occCulledTris := 0
 		var doubleList []int
 		var alphaList []int
 		var additiveList []int
@@ -1030,6 +1222,11 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 					continue
 				}
 			} else if d.radius < 2.8 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.008, 75.0) {
+				continue
+			}
+			if occActive && !r.occ.TestAABB(math3d.AABB{Min: d.worldMin, Max: d.worldMax}, viewProj) {
+				occCulled++
+				occCulledTris += d.triCount
 				continue
 			}
 			switch d.blendKind {
@@ -1092,6 +1289,9 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		r.lastDrawn = drawn
 		r.lastTotal = len(r.drawables)
 		r.lastMainTris = mainTris
+		r.lastOccCulled = occCulled
+		r.lastOccCulledTris = occCulledTris
+		r.lastOccMs = float64(time.Since(tOcc0).Microseconds()) / 1000.0
 	}
 
 	pass.End()

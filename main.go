@@ -520,9 +520,10 @@ func Root(cx *core.Scope) core.Node {
 			frameTick++
 			if frameTick%15 == 0 {
 				fpsSig.Set(smoothFPS)
-				statsSig.Set(fmt.Sprintf("%dx%d · Main %.1fM tris (%.1fms) · CSM %.1fM tris (%.1fms) · Post %.1fms",
+				statsSig.Set(fmt.Sprintf("%dx%d · Main %.1fM (%.1fms) · Occ -%.1fM (%d, %.1fms) · CSM %.1fM (%.1fms) · Post %.1fms",
 					renderer.lastFrameW, renderer.lastFrameH,
 					float64(renderer.lastMainTris)/1e6, renderer.lastMainMs,
+					float64(renderer.lastOccCulledTris)/1e6, renderer.lastOccCulled, renderer.lastOccMs,
 					float64(renderer.lastShadowTris)/1e6, renderer.lastCsmMs,
 					renderer.lastPostMs))
 			}
