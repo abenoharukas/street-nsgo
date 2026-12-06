@@ -553,7 +553,7 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 			if rp.Material != nil && *rp.Material >= 0 && *rp.Material < len(doc.Materials) {
 				matID = matBase + *rp.Material
 			}
-			sm.Primitives = append(sm.Primitives, streetPrimitive{
+			prim := streetPrimitive{
 				Mesh: render3d.Mesh{
 					Positions: pos,
 					Normals:   nrm,
@@ -563,7 +563,10 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 				MaterialID: matID,
 				LocalMin:   lmin,
 				LocalMax:   lmax,
-			})
+			}
+			// Spatially chunk giant world-spanning meshes (e.g. offline-RT merged city layers)
+			// into 128m XZ cells so view-frustum culling drops out-of-view city blocks without inflating draw calls.
+			sm.Primitives = append(sm.Primitives, spatialChunkPrimitive(prim, 128.0)...)
 		}
 		out.Meshes[meshBase+mi] = sm
 	}
@@ -683,4 +686,123 @@ func transformAABB(m math3d.Mat4, lmin, lmax math3d.Vec3) (math3d.Vec3, math3d.V
 		}
 	}
 	return omin, omax
+}
+
+// spatialChunkPrimitive splits a large world-spanning primitive into XZ grid cells of cellSize meters
+// so each chunk gets a tight AABB for view-frustum and CSM cascade culling.
+func spatialChunkPrimitive(prim streetPrimitive, cellSize float32) []streetPrimitive {
+	spanX := prim.LocalMax.X - prim.LocalMin.X
+	spanZ := prim.LocalMax.Z - prim.LocalMin.Z
+	pos := prim.Mesh.Positions
+	idx := prim.Mesh.Indices
+	var triCount int
+	if len(idx) > 0 {
+		triCount = len(idx) / 3
+	} else {
+		triCount = len(pos) / 3
+	}
+	if triCount < 2000 || (spanX <= cellSize*1.25 && spanZ <= cellSize*1.25) {
+		return []streetPrimitive{prim}
+	}
+
+	type cellKey struct{ gx, gz int32 }
+	invCell := 1.0 / float64(cellSize)
+	buckets := make(map[cellKey][]uint32, 64)
+
+	for t := range triCount {
+		var i0, i1, i2 uint32
+		if len(idx) > 0 {
+			i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+		} else {
+			i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+		}
+		if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+			continue
+		}
+		p0, p1, p2 := pos[i0], pos[i1], pos[i2]
+		cx := float64(p0.X+p1.X+p2.X) * (1.0 / 3.0)
+		cz := float64(p0.Z+p1.Z+p2.Z) * (1.0 / 3.0)
+		key := cellKey{
+			gx: int32(math.Floor(cx * invCell)),
+			gz: int32(math.Floor(cz * invCell)),
+		}
+		buckets[key] = append(buckets[key], i0, i1, i2)
+	}
+	if len(buckets) <= 1 {
+		return []streetPrimitive{prim}
+	}
+
+	hasNorm := len(prim.Mesh.Normals) == len(pos)
+	hasUV := len(prim.Mesh.UVs) == len(pos)
+	// Stamp-based vertex remapping avoids per-cell map allocations.
+	remapStamp := make([]uint32, len(pos))
+	remapIdx := make([]uint32, len(pos))
+	var curStamp uint32
+
+	chunks := make([]streetPrimitive, 0, len(buckets))
+	for _, triIdx := range buckets {
+		if len(triIdx) == 0 {
+			continue
+		}
+		curStamp++
+		cPos := make([]math3d.Vec3, 0, min(len(triIdx), len(pos)))
+		var cNorm []math3d.Vec3
+		if hasNorm {
+			cNorm = make([]math3d.Vec3, 0, cap(cPos))
+		}
+		var cUV []math3d.Vec2
+		if hasUV {
+			cUV = make([]math3d.Vec2, 0, cap(cPos))
+		}
+		cIdx := make([]uint32, len(triIdx))
+		lmin := math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32}
+		lmax := math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32}
+
+		for j, vi := range triIdx {
+			if remapStamp[vi] != curStamp {
+				remapStamp[vi] = curStamp
+				newIdx := uint32(len(cPos))
+				remapIdx[vi] = newIdx
+				p := pos[vi]
+				cPos = append(cPos, p)
+				if hasNorm {
+					cNorm = append(cNorm, prim.Mesh.Normals[vi])
+				}
+				if hasUV {
+					cUV = append(cUV, prim.Mesh.UVs[vi])
+				}
+				if p.X < lmin.X {
+					lmin.X = p.X
+				}
+				if p.Y < lmin.Y {
+					lmin.Y = p.Y
+				}
+				if p.Z < lmin.Z {
+					lmin.Z = p.Z
+				}
+				if p.X > lmax.X {
+					lmax.X = p.X
+				}
+				if p.Y > lmax.Y {
+					lmax.Y = p.Y
+				}
+				if p.Z > lmax.Z {
+					lmax.Z = p.Z
+				}
+			}
+			cIdx[j] = remapIdx[vi]
+		}
+		chunks = append(chunks, streetPrimitive{
+			Mesh: render3d.Mesh{
+				Positions: cPos,
+				Normals:   cNorm,
+				UVs:       cUV,
+				Indices:   cIdx,
+			},
+			MaterialID: prim.MaterialID,
+			LocalMin:   lmin,
+			LocalMax:   lmax,
+		})
+	}
+	return chunks
 }

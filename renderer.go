@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/game/pkg/math3d"
 	"github.com/nsgo-dev/game/pkg/render3d"
@@ -175,6 +176,9 @@ type uploadedPrimitive struct {
 	mesh       *render3d.GPUMesh
 	materialID int
 	texGroup   *gpu.BindGroup
+	triCount   int
+	localMin   math3d.Vec3
+	localMax   math3d.Vec3
 }
 
 const (
@@ -184,14 +188,26 @@ const (
 )
 
 type gpuDrawable struct {
-	mesh      *render3d.GPUMesh
-	texGroup  *gpu.BindGroup
-	draw      *render3d.PBRDrawBuffer
-	world     math3d.Mat4
-	worldMin  math3d.Vec3
-	worldMax  math3d.Vec3
-	diagSize  float32
-	blendKind uint8
+	mesh       *render3d.GPUMesh
+	texGroup   *gpu.BindGroup
+	draw       *render3d.PBRDrawBuffer
+	world      math3d.Mat4
+	worldMin   math3d.Vec3
+	worldMax   math3d.Vec3
+	center     math3d.Vec3
+	radius     float32
+	diagSize   float32
+	triCount   int
+	castShadow bool
+	isFoliage  bool
+	blendKind  uint8
+}
+
+type shadowCell struct {
+	mesh     *render3d.GPUMesh
+	triCount int
+	worldMin math3d.Vec3
+	worldMax math3d.Vec3
 }
 
 type texPairKey struct {
@@ -221,10 +237,27 @@ type Renderer struct {
 	whiteTex *render3d.GPUTexture
 	whiteBG  *gpu.BindGroup
 
-	gpuTexs   []*render3d.GPUTexture
-	pairBGs   map[texPairKey]*gpu.BindGroup
-	meshes    [][]uploadedPrimitive
-	drawables []gpuDrawable
+	gpuTexs     []*render3d.GPUTexture
+	pairBGs     map[texPairKey]*gpu.BindGroup
+	meshes      [][]uploadedPrimitive
+	drawables   []gpuDrawable
+	shadowCells []shadowCell
+
+	// Dirty tracking for static-scene CSM reuse when camera & sun are stationary.
+	shadowReady     bool
+	shadowLogged    bool
+	lastShadowPos   math3d.Vec3
+	lastShadowFwd   math3d.Vec3
+	lastShadowHour  float64
+	lastShadowOn    bool
+	lastShadowDraws int
+	lastShadowTris  int
+	lastMainTris    int
+	lastFrameW      int
+	lastFrameH      int
+	lastCsmMs       float64
+	lastMainMs      float64
+	lastPostMs      float64
 
 	scene        *streetScene
 	nextTex      int
@@ -284,8 +317,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	ssaoCfg.Bias = 0.05
 	ssaoCfg.Intensity = 1.45
 	ssaoCfg.Power = 1.6
-	ssaoCfg.SampleCount = 12
-	ssaoCfg.BlurRadius = 2
+	ssaoCfg.SampleCount = 8
+	ssaoCfg.BlurRadius = 1
 	ssaoCfg.DepthThreshold = 0.5
 	ssaoCfg.Near = 1.0
 	ssaoCfg.Far = 6000.0
@@ -295,7 +328,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	bloomCfg.SoftKnee = 0.45
 	bloomCfg.Intensity = 0.36
 	bloomCfg.Radius = 1.8
-	bloomCfg.BlurPasses = 4
+	bloomCfg.BlurPasses = 3
 	bloomCfg.HalfRes = true
 
 	r.post, err = render3d.NewPostStack3D(cx, dev, render3d.PostStack3DOptions{
@@ -315,16 +348,17 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("post stack: %w", err)
 	}
 
-	// Cascaded shadow maps for real directional sun/moon shadows.
+	// Cascaded shadow maps for real directional sun/moon shadows (3 crisp cascades around visible region).
 	r.csmCfg = render3d.DefaultCSMConfig()
 	r.csmCfg.Label = "street.csm"
-	r.csmCfg.CascadeCount = 4
+	r.csmCfg.CascadeCount = 3
 	r.csmCfg.Resolution = 1024
-	r.csmCfg.MaxShadowDistance = 480
-	r.csmCfg.DepthBias = 0.0012
-	r.csmCfg.NormalBias = 0.12
-	r.csmCfg.CasterPadding = 180
-	r.csmCfg.MaxCasters = 8192
+	r.csmCfg.SplitLambda = 0.78
+	r.csmCfg.MaxShadowDistance = 280
+	r.csmCfg.DepthBias = 0.0008
+	r.csmCfg.NormalBias = 0.05
+	r.csmCfg.CasterPadding = 120
+	r.csmCfg.MaxCasters = 64
 	r.csmCfg.Retained = true
 	r.csm, err = render3d.NewCascadedShadowMap(cx, dev, r.csmCfg)
 	if err != nil {
@@ -500,6 +534,9 @@ func (r *Renderer) AttachScene(sc *streetScene) {
 	r.pairBGs = make(map[texPairKey]*gpu.BindGroup)
 	r.meshes = make([][]uploadedPrimitive, len(sc.Meshes))
 	r.drawables = nil
+	r.shadowCells = nil
+	r.shadowReady = false
+	r.shadowLogged = false
 	r.nextTex = 0
 	r.nextMesh = 0
 	r.nextDrawable = 0
@@ -651,10 +688,17 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 					}
 				}
 			}
+			triCount := len(p.Mesh.Indices) / 3
+			if triCount == 0 {
+				triCount = len(p.Mesh.Positions) / 3
+			}
 			prims = append(prims, uploadedPrimitive{
 				mesh:       gm,
 				materialID: p.MaterialID,
 				texGroup:   tg,
+				triCount:   triCount,
+				localMin:   p.LocalMin,
+				localMax:   p.LocalMax,
 			})
 		}
 		r.meshes[r.nextMesh] = prims
@@ -672,32 +716,49 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				Roughness: 0.7,
 			}
 			blendKind := blendOpaque
+			castShadow := true
+			isFoliage := false
 			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
 				sm := r.scene.Materials[up.materialID]
 				mat = sm.PBR
+				nameLower := strings.ToLower(sm.Name)
 				if sm.AlphaMode == "BLEND" {
-					nameLower := strings.ToLower(sm.Name)
 					if strings.Contains(nameLower, "halo") || strings.Contains(nameLower, "glow") {
 						blendKind = blendAdditive
+						castShadow = false
 					} else {
 						blendKind = blendAlpha
 					}
 				}
+				if castShadow && !materialCastsShadow(nameLower) {
+					castShadow = false
+				}
+				isFoliage = strings.Contains(nameLower, "flower") ||
+					strings.Contains(nameLower, "foliage") ||
+					strings.Contains(nameLower, "hedge")
 			}
 			db, err := render3d.NewPBRDrawBuffer(r.cx, r.dev, r.drawLayout, render3d.NewPBRDrawUniform(inst.World, mat), true)
 			if err != nil {
 				fmt.Printf("NewPBRDrawBuffer %d err: %v\n", r.nextDrawable, err)
 				continue
 			}
+			wmin, wmax := transformAABB(inst.World, up.localMin, up.localMax)
+			center := wmin.Add(wmax).Scale(0.5)
+			diag := wmax.Sub(wmin).Len()
 			r.drawables = append(r.drawables, gpuDrawable{
-				mesh:      up.mesh,
-				texGroup:  up.texGroup,
-				draw:      db,
-				world:     inst.World,
-				worldMin:  inst.WorldMin,
-				worldMax:  inst.WorldMax,
-				diagSize:  inst.WorldMax.Sub(inst.WorldMin).Len(),
-				blendKind: blendKind,
+				mesh:       up.mesh,
+				texGroup:   up.texGroup,
+				draw:       db,
+				world:      inst.World,
+				worldMin:   wmin,
+				worldMax:   wmax,
+				center:     center,
+				radius:     diag * 0.5,
+				diagSize:   diag,
+				triCount:   up.triCount,
+				castShadow: castShadow,
+				isFoliage:  isFoliage,
+				blendKind:  blendKind,
 			})
 		}
 		r.nextDrawable++
@@ -708,10 +769,154 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	cur := r.nextTex + r.nextMesh + r.nextDrawable
 	if total == 0 || cur >= total {
 		r.uploadDone = true
-		fmt.Printf("Upload done: %d drawables, %d texs, %d meshes\n", len(r.drawables), len(r.gpuTexs), len(r.meshes))
+		r.buildMergedShadowCells(64.0)
+		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d texs, %d meshes\n",
+			len(r.drawables), len(r.shadowCells), len(r.gpuTexs), len(r.meshes))
 		return 1, true
 	}
 	return float64(cur) / float64(total), false
+}
+
+// materialCastsShadow filters out dense offline-RT foliage/flowers, flat ground/road planes,
+// and tiny vehicle sub-meshes that add >21M triangles to shadow cascades without meaningful shadow contribution.
+func materialCastsShadow(nameLower string) bool {
+	for _, kw := range []string{
+		"flower", "foliage", "hedge", "grass", "leaf",
+		"road", "asphalt", "sidewalk", "paver", "ground", "plaza", "lane", "lot_pad", "tactile", "curb",
+		"halo", "car_", "kei_car", "tire", "wheel",
+	} {
+		if strings.Contains(nameLower, kw) {
+			return false
+		}
+	}
+	return true
+}
+
+// buildMergedShadowCells bakes all static shadow-casting geometry into material-agnostic
+// 64m×64m world-space GPUMesh cells so CSM cascades draw only ~20-40 merged meshes
+// with identity transforms (zero WriteBuffer, zero dynamic offsets, tight spatial culling).
+func (r *Renderer) buildMergedShadowCells(cellSize float32) {
+	if r.csm == nil || !r.csm.Valid() || r.dev == nil || r.scene == nil {
+		return
+	}
+	type cellKey struct{ gx, gz int32 }
+	type cellAccum struct {
+		positions []math3d.Vec3
+		indices   []uint32
+		wmin      math3d.Vec3
+		wmax      math3d.Vec3
+	}
+	invCell := 1.0 / float64(cellSize)
+	cells := make(map[cellKey]*cellAccum, 128)
+
+	for _, inst := range r.scene.Instances {
+		if inst.MeshID < 0 || inst.MeshID >= len(r.scene.Meshes) {
+			continue
+		}
+		sm := r.scene.Meshes[inst.MeshID]
+		for _, p := range sm.Primitives {
+			if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
+				mat := r.scene.Materials[p.MaterialID]
+				nl := strings.ToLower(mat.Name)
+				if mat.AlphaMode == "BLEND" && (strings.Contains(nl, "halo") || strings.Contains(nl, "glow")) {
+					continue
+				}
+				if !materialCastsShadow(nl) {
+					continue
+				}
+			}
+			wmin, wmax := transformAABB(inst.World, p.LocalMin, p.LocalMax)
+			if wmax.Sub(wmin).Len() < 1.8 {
+				continue
+			}
+			pos := p.Mesh.Positions
+			idx := p.Mesh.Indices
+			if len(pos) == 0 {
+				continue
+			}
+			var triCount int
+			if len(idx) > 0 {
+				triCount = len(idx) / 3
+			} else {
+				triCount = len(pos) / 3
+			}
+			for t := range triCount {
+				var i0, i1, i2 uint32
+				if len(idx) > 0 {
+					i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+				} else {
+					i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+				}
+				if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+					continue
+				}
+				wp0 := inst.World.TransformPoint(pos[i0])
+				wp1 := inst.World.TransformPoint(pos[i1])
+				wp2 := inst.World.TransformPoint(pos[i2])
+				cx := float64(wp0.X+wp1.X+wp2.X) * (1.0 / 3.0)
+				cz := float64(wp0.Z+wp1.Z+wp2.Z) * (1.0 / 3.0)
+				key := cellKey{
+					gx: int32(math.Floor(cx * invCell)),
+					gz: int32(math.Floor(cz * invCell)),
+				}
+				acc := cells[key]
+				if acc == nil {
+					acc = &cellAccum{
+						wmin: math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32},
+						wmax: math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32},
+					}
+					cells[key] = acc
+				}
+				base := uint32(len(acc.positions))
+				acc.positions = append(acc.positions, wp0, wp1, wp2)
+				acc.indices = append(acc.indices, base, base+1, base+2)
+				for _, wp := range [3]math3d.Vec3{wp0, wp1, wp2} {
+					if wp.X < acc.wmin.X {
+						acc.wmin.X = wp.X
+					}
+					if wp.Y < acc.wmin.Y {
+						acc.wmin.Y = wp.Y
+					}
+					if wp.Z < acc.wmin.Z {
+						acc.wmin.Z = wp.Z
+					}
+					if wp.X > acc.wmax.X {
+						acc.wmax.X = wp.X
+					}
+					if wp.Y > acc.wmax.Y {
+						acc.wmax.Y = wp.Y
+					}
+					if wp.Z > acc.wmax.Z {
+						acc.wmax.Z = wp.Z
+					}
+				}
+			}
+		}
+	}
+
+	r.shadowCells = make([]shadowCell, 0, len(cells))
+	for key, acc := range cells {
+		if len(acc.indices) == 0 {
+			continue
+		}
+		gm, err := render3d.UploadMesh(r.cx, r.dev, render3d.Mesh{
+			Positions: acc.positions,
+			Indices:   acc.indices,
+		}, render3d.MeshUpload{
+			Label:    fmt.Sprintf("street.shadow_cell_%d_%d", key.gx, key.gz),
+			Retained: true,
+		})
+		if err != nil {
+			continue
+		}
+		r.shadowCells = append(r.shadowCells, shadowCell{
+			mesh:     gm,
+			triCount: len(acc.indices) / 3,
+			worldMin: acc.wmin,
+			worldMax: acc.wmax,
+		})
+	}
+	r.shadowReady = false
 }
 
 // Draw renders CSM shadows, the 3D sky dome, visible street drawables, and PostStack3D (SSAO + Bloom).
@@ -720,6 +925,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		return
 	}
 	w, h := frame.Size()
+	r.lastFrameW, r.lastFrameH = w, h
 	aspect := float32(16.0 / 9.0)
 	if w > 0 && h > 0 {
 		cam.SetViewport(float32(w), float32(h))
@@ -737,13 +943,16 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	atmo := render3d.SampleAtmosphere(hour)
 	lightDir := atmo.SunDir.Scale(-1)
 
+	// Boost sunlit contrast slightly so shadowed vs sunlit facades read with crisp depth.
+	dirIntensity := atmo.SunIntensity * 1.25
+
 	// Build dynamic directional light (sun or moon) and scaled nearest-16 point lights.
 	// Ambient is set to 0 because fs_main/fs_alpha compute hemisphere diffuse + sky-IBL specular.
 	rig := render3d.LightRig{
 		Directional: []render3d.DirectionalLight{{
 			Direction: lightDir,
 			Color:     atmo.SunColor,
-			Intensity: atmo.SunIntensity,
+			Intensity: dirIntensity,
 		}},
 	}
 	if len(r.allPoints) > 0 {
@@ -771,38 +980,62 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	// Update shared 24h atmosphere & 3D sky dome uniform.
 	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled)
 
-	// Render Cascaded Shadow Maps (4 cascades) before the main scene pass.
+	// Render Cascaded Shadow Maps ONLY when camera, sun hour, or shadow toggle changed.
+	// Static caster matrices live in r.staticCasterBG (zero per-frame WriteBuffer calls).
+	t0 := time.Now()
 	if r.csm != nil && r.csm.Valid() {
-		csmFrame := render3d.FitCascadesFromCamera(&cam, lightDir, r.csmCfg)
-		if r.csm.Update(r.dev, csmFrame) == nil {
-			for ci := range csmFrame.CascadeCount {
-				sp := r.csm.BeginCascadePass(frame, ci)
-				if sp == nil {
-					continue
-				}
-				if shadowsEnabled && r.uploadDone && len(r.drawables) > 0 {
-					cFrustum := math3d.FrustumFromMat4(csmFrame.Cascades[ci].LightViewProj)
-					var minSize float32
-					if ci == 2 {
-						minSize = 1.5
-					} else if ci >= 3 {
-						minSize = 4.5
+		view := cam.ViewMatrix()
+		camFwd := math3d.Vec3{X: -view[2], Y: -view[6], Z: -view[10]}.Norm()
+		moved := !r.shadowReady ||
+			r.lastShadowOn != shadowsEnabled ||
+			math.Abs(r.lastShadowHour-hour) > 1e-4 ||
+			cam.Pos.Sub(r.lastShadowPos).LenSq() > 0.04 ||
+			camFwd.Sub(r.lastShadowFwd).LenSq() > 1e-4
+
+		if moved {
+			csmFrame := render3d.FitCascadesFromCamera(&cam, lightDir, r.csmCfg)
+			if r.csm.Update(r.dev, csmFrame) == nil {
+				var perCascade [4]int
+				totalShadowDraws := 0
+				totalShadowTris := 0
+				for ci := range csmFrame.CascadeCount {
+					sp := r.csm.BeginCascadePass(frame, ci)
+					if sp == nil {
+						continue
 					}
-					for i := range r.drawables {
-						d := &r.drawables[i]
-						if d.blendKind == blendAdditive || d.diagSize < minSize {
-							continue
+					if shadowsEnabled && r.uploadDone && len(r.shadowCells) > 0 {
+						cFrustum := math3d.FrustumFromMat4(csmFrame.Cascades[ci].LightViewProj)
+						for i := range r.shadowCells {
+							sc := &r.shadowCells[i]
+							if !aabbInFrustum(cFrustum, sc.worldMin, sc.worldMax) {
+								continue
+							}
+							r.csm.DrawCaster(sp, sc.mesh, math3d.Mat4Identity())
+							perCascade[ci]++
+							totalShadowDraws++
+							totalShadowTris += sc.triCount
 						}
-						if !aabbInFrustum(cFrustum, d.worldMin, d.worldMax) {
-							continue
-						}
-						r.csm.DrawCaster(sp, d.mesh, d.world)
+					}
+					sp.End()
+				}
+				r.lastShadowDraws = totalShadowDraws
+				r.lastShadowTris = totalShadowTris
+				if r.uploadDone {
+					r.shadowReady = true
+					r.lastShadowPos = cam.Pos
+					r.lastShadowFwd = camFwd
+					r.lastShadowHour = hour
+					r.lastShadowOn = shadowsEnabled
+					if !r.shadowLogged && shadowsEnabled {
+						r.shadowLogged = true
+						fmt.Printf("CSM shadow pass: %d draws, %.2fM tris (cascades: %d, %d, %d) @ %dx%d\n",
+							totalShadowDraws, float64(totalShadowTris)/1e6, perCascade[0], perCascade[1], perCascade[2], w, h)
 					}
 				}
-				sp.End()
 			}
 		}
 	}
+	t1 := time.Now()
 
 	// Render main 3D scene into PostStack3D's HDR color + Depth32Float target.
 	pass := r.post.BeginScenePass(frame, r.skyColor)
@@ -818,13 +1051,30 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		r.lights.Bind(pass)
 
 		frustum := cam.Frustum()
+		eye := cam.Pos
 		drawn := 0
+		mainTris := 0
 		var alphaList []int
 		var additiveList []int
 		for i := range r.drawables {
 			d := &r.drawables[i]
 			if !aabbInFrustum(frustum, d.worldMin, d.worldMax) {
 				continue
+			}
+			// Distance-based LOD culling for dense foliage/flowers and tiny sub-pixel props.
+			if d.isFoliage {
+				if d.center.Sub(eye).LenSq() > 140.0*140.0 {
+					continue
+				}
+			} else if d.radius < 2.8 {
+				distSq := d.center.Sub(eye).LenSq()
+				maxDist := d.radius * 125.0
+				if maxDist < 75.0 {
+					maxDist = 75.0
+				}
+				if distSq > maxDist*maxDist {
+					continue
+				}
 			}
 			switch d.blendKind {
 			case blendAlpha:
@@ -838,6 +1088,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			pass.SetBindGroup(baseColorGroup, d.texGroup)
 			d.mesh.Draw(pass)
 			drawn++
+			mainTris += d.triCount
 		}
 		if len(alphaList) > 0 && r.alphaPipe != nil && r.alphaPipe.Valid() {
 			pass.SetPipeline(r.alphaPipe)
@@ -849,6 +1100,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				pass.SetBindGroup(baseColorGroup, d.texGroup)
 				d.mesh.Draw(pass)
 				drawn++
+				mainTris += d.triCount
 			}
 		}
 		if len(additiveList) > 0 && r.blendPipe != nil && r.blendPipe.Valid() {
@@ -861,18 +1113,26 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				pass.SetBindGroup(baseColorGroup, d.texGroup)
 				d.mesh.Draw(pass)
 				drawn++
+				mainTris += d.triCount
 			}
 		}
 		r.lastDrawn = drawn
 		r.lastTotal = len(r.drawables)
+		r.lastMainTris = mainTris
 	}
 
 	pass.End()
+	t2 := time.Now()
 
 	// Run SSAO -> Bloom and write final image to the swapchain.
 	if err := r.post.ApplyScene(r.dev, frame, nil); err != nil {
 		fmt.Printf("post ApplyScene err: %v\n", err)
 	}
+	t3 := time.Now()
+
+	r.lastCsmMs = float64(t1.Sub(t0).Microseconds()) / 1000.0
+	r.lastMainMs = float64(t2.Sub(t1).Microseconds()) / 1000.0
+	r.lastPostMs = float64(t3.Sub(t2).Microseconds()) / 1000.0
 }
 
 func aabbInFrustum(f math3d.Frustum, bmin, bmax math3d.Vec3) bool {

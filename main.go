@@ -521,11 +521,11 @@ func Root(cx *core.Scope) core.Node {
 			frameTick++
 			if frameTick%15 == 0 {
 				fpsSig.Set(smoothFPS)
-				cam.mu.Lock()
-				p := cam.pos
-				cam.mu.Unlock()
-				statsSig.Set(fmt.Sprintf("Drawn: %d/%d  ·  Pos: (%.1f, %.1f, %.1f)",
-					renderer.lastDrawn, renderer.lastTotal, p.X, p.Y, p.Z))
+				statsSig.Set(fmt.Sprintf("%dx%d · Main %.1fM tris (%.1fms) · CSM %.1fM tris (%.1fms) · Post %.1fms",
+					renderer.lastFrameW, renderer.lastFrameH,
+					float64(renderer.lastMainTris)/1e6, renderer.lastMainMs,
+					float64(renderer.lastShadowTris)/1e6, renderer.lastCsmMs,
+					renderer.lastPostMs))
 			}
 		},
 		OnError: func(err gpu.Error) {
