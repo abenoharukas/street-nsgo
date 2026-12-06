@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/nsgo-dev/game/pkg/math3d"
-	"github.com/nsgo-dev/game/pkg/render3d"
 	"github.com/nsgo-dev/game/pkg/scene3d"
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
@@ -154,7 +153,7 @@ func Root(cx *core.Scope) core.Node {
 	}
 	applyTimePreset := func(hour float64) {
 		hourSig.Set(hour)
-		exposureSig.Set(render3d.SampleAtmosphere(hour).Exposure)
+		exposureSig.Set(SampleAtmosphere(hour).Exposure)
 	}
 
 	cx.OnKey("1", setWalk)
@@ -320,7 +319,7 @@ func Root(cx *core.Scope) core.Node {
 							},
 							core.Dynamic(func(*core.Scope) core.Node {
 								cur := hourSig.Get()
-								btn := func(p render3d.AtmospherePreset) core.Node {
+								btn := func(p AtmospherePreset) core.Node {
 									variant := ui.ButtonSecondary
 									if math.Abs(cur-p.Hour) < 0.45 {
 										variant = ui.ButtonPrimary

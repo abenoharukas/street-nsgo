@@ -3,12 +3,10 @@ package main
 import (
 	"fmt"
 	"math"
-
-	"github.com/nsgo-dev/game/pkg/render3d"
 )
 
-// Localized Chinese labels for render3d.DefaultAtmospherePresets().
-var timePresets = []render3d.AtmospherePreset{
+// Localized Chinese labels for DefaultAtmospherePresets().
+var timePresets = []AtmospherePreset{
 	{ID: "dawn", Label: "朝霞", Hour: 6.15},
 	{ID: "day", Label: "白天", Hour: 13.5},
 	{ID: "dusk", Label: "晚霞", Hour: 17.5},

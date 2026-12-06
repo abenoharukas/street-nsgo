@@ -34,7 +34,7 @@ struct PBRDrawUniform {
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
-` + render3d.AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + `
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -227,7 +227,7 @@ type Renderer struct {
 
 	camBuf     *render3d.CameraBuffer
 	lights     *render3d.GPULightBuffer
-	skyDome    *render3d.SkyDome
+	skyDome    *SkyDome
 	csm        *render3d.CascadedShadowMap
 	csmCfg     render3d.CSMConfig
 	msaa       *render3d.MSAATarget
@@ -375,7 +375,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	}
 
 	// Reusable procedural 3D sky dome & shared atmosphere uniform buffer.
-	r.skyDome, err = render3d.NewSkyDome(cx, dev, render3d.SkyDomeOptions{
+	r.skyDome, err = NewSkyDome(cx, dev, SkyDomeOptions{
 		Label:       "street.sky",
 		ColorFormat: r.msaa.ColorFormat(),
 		DepthFormat: r.msaa.DepthFormat(),
@@ -427,7 +427,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Entries: []gpu.BindGroupEntry{
 			{Binding: 0, Texture: r.whiteTex.Texture()},
 			{Binding: 1, Sampler: r.sampler.Sampler()},
-			{Binding: 2, Buffer: r.skyDome.Buffer(), Size: render3d.AtmosphereUniformSize},
+			{Binding: 2, Buffer: r.skyDome.Buffer(), Size: AtmosphereUniformSize},
 			{Binding: 3, Texture: r.whiteTex.Texture()},
 			{Binding: 4, Buffer: r.csm.UniformBuffer(), Size: render3d.CSMUniformSize},
 			{Binding: 5, Texture: r.csm.DepthTexture()},
@@ -717,7 +717,7 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 							Entries: []gpu.BindGroupEntry{
 								{Binding: 0, Texture: baseT},
 								{Binding: 1, Sampler: r.sampler.Sampler()},
-								{Binding: 2, Buffer: r.skyDome.Buffer(), Size: render3d.AtmosphereUniformSize},
+								{Binding: 2, Buffer: r.skyDome.Buffer(), Size: AtmosphereUniformSize},
 								{Binding: 3, Texture: emT},
 								{Binding: 4, Buffer: r.csm.UniformBuffer(), Size: render3d.CSMUniformSize},
 								{Binding: 5, Texture: r.csm.DepthTexture()},
@@ -903,7 +903,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 
 	r.camBuf.WriteCamera(&cam)
 
-	atmo := render3d.SampleAtmosphere(hour)
+	atmo := SampleAtmosphere(hour)
 	lightDir := atmo.SunDir.Scale(-1)
 
 	// Boost sunlit contrast slightly so shadowed vs sunlit facades read with crisp depth.
