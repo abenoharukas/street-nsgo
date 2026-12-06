@@ -210,14 +210,8 @@ type gpuDrawable struct {
 	triCount   int
 	castShadow bool
 	isFoliage  bool
+	doubleSide bool
 	blendKind  uint8
-}
-
-type shadowCell struct {
-	mesh     *render3d.GPUMesh
-	triCount int
-	worldMin math3d.Vec3
-	worldMax math3d.Vec3
 }
 
 type texPairKey struct {
@@ -225,7 +219,7 @@ type texPairKey struct {
 	em   int
 }
 
-// Renderer manages NSGo render3d resources (CSM shadows, SkyDome, PostStack3D SSAO+Bloom)
+// Renderer manages NSGo render3d resources (CSM shadows, SkyDome, PostStack3D SSAO+Bloom, StaticShadowGrid)
 // and progressive GPU upload for the street scene.
 type Renderer struct {
 	cx  *core.Scope
@@ -240,6 +234,7 @@ type Renderer struct {
 	drawLayout *gpu.BindGroupLayout
 	texLayout  *gpu.BindGroupLayout
 	pipe       *gpu.Pipeline
+	pipeDouble *gpu.Pipeline
 	alphaPipe  *gpu.Pipeline
 	blendPipe  *gpu.Pipeline
 
@@ -247,11 +242,11 @@ type Renderer struct {
 	whiteTex *render3d.GPUTexture
 	whiteBG  *gpu.BindGroup
 
-	gpuTexs     []*render3d.GPUTexture
-	pairBGs     map[texPairKey]*gpu.BindGroup
-	meshes      [][]uploadedPrimitive
-	drawables   []gpuDrawable
-	shadowCells []shadowCell
+	gpuTexs    []*render3d.GPUTexture
+	pairBGs    map[texPairKey]*gpu.BindGroup
+	meshes     [][]uploadedPrimitive
+	drawables  []gpuDrawable
+	shadowGrid *render3d.StaticShadowGrid
 
 	// Dirty tracking for static-scene CSM reuse when camera & sun are stationary.
 	shadowReady     bool
@@ -321,7 +316,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("draw layout: %w", err)
 	}
 
-	// Offscreen HDR + Depth post-processing stack (clean subtle SSAO + soft atmospheric Bloom).
+	// Offscreen HDR + Depth post-processing stack (half-res SSAO + soft atmospheric Bloom).
 	ssaoCfg := render3d.DefaultSSAOConfig()
 	ssaoCfg.Radius = 0.72
 	ssaoCfg.Bias = 0.04
@@ -330,6 +325,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	ssaoCfg.SampleCount = 12
 	ssaoCfg.BlurRadius = 2
 	ssaoCfg.DepthThreshold = 0.22
+	ssaoCfg.HalfRes = true
 	ssaoCfg.Near = 1.0
 	ssaoCfg.Far = 6000.0
 
@@ -468,7 +464,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
 			FrontFace: gpu.FrontCCW,
-			CullMode:  gpu.CullNone,
+			CullMode:  gpu.CullBack,
 		},
 		DepthStencil: &gpu.DepthStencilState{
 			Format:       sceneDepthFmt,
@@ -482,6 +478,30 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	})
 	if err != nil {
 		return fmt.Errorf("create pipeline: %w", err)
+	}
+	r.pipeDouble, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.lit_pbr_double",
+		Layouts:       layouts,
+		Vertex:        gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
+		Fragment:      gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       sceneDepthFmt,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    sceneColorFmt,
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create double-sided pipeline: %w", err)
 	}
 	r.alphaPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.alpha_pbr",
@@ -544,7 +564,7 @@ func (r *Renderer) AttachScene(sc *streetScene) {
 	r.pairBGs = make(map[texPairKey]*gpu.BindGroup)
 	r.meshes = make([][]uploadedPrimitive, len(sc.Meshes))
 	r.drawables = nil
-	r.shadowCells = nil
+	r.shadowGrid = nil
 	r.shadowReady = false
 	r.shadowLogged = false
 	r.nextTex = 0
@@ -733,9 +753,11 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			blendKind := blendOpaque
 			castShadow := true
 			isFoliage := false
+			doubleSide := false
 			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
 				sm := r.scene.Materials[up.materialID]
 				mat = sm.PBR
+				doubleSide = sm.DoubleSide
 				nameLower := strings.ToLower(sm.Name)
 				if sm.AlphaMode == "BLEND" {
 					if strings.Contains(nameLower, "halo") || strings.Contains(nameLower, "glow") {
@@ -773,6 +795,7 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				triCount:   up.triCount,
 				castShadow: castShadow,
 				isFoliage:  isFoliage,
+				doubleSide: doubleSide,
 				blendKind:  blendKind,
 			})
 		}
@@ -786,7 +809,7 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 		r.uploadDone = true
 		r.buildMergedShadowCells(64.0)
 		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d texs, %d meshes\n",
-			len(r.drawables), len(r.shadowCells), len(r.gpuTexs), len(r.meshes))
+			len(r.drawables), r.shadowGrid.CellCount(), len(r.gpuTexs), len(r.meshes))
 		return 1, true
 	}
 	return float64(cur) / float64(total), false
@@ -807,23 +830,13 @@ func materialCastsShadow(nameLower string) bool {
 	return true
 }
 
-// buildMergedShadowCells bakes all static shadow-casting geometry into material-agnostic
-// 64m×64m world-space GPUMesh cells so CSM cascades draw only ~20-40 merged meshes
-// with identity transforms (zero WriteBuffer, zero dynamic offsets, tight spatial culling).
+// buildMergedShadowCells delegates to render3d.BuildStaticShadowGrid so static shadow geometry
+// is baked into 64m×64m world-space cells drawn with identity transforms.
 func (r *Renderer) buildMergedShadowCells(cellSize float32) {
 	if r.csm == nil || !r.csm.Valid() || r.dev == nil || r.scene == nil {
 		return
 	}
-	type cellKey struct{ gx, gz int32 }
-	type cellAccum struct {
-		positions []math3d.Vec3
-		indices   []uint32
-		wmin      math3d.Vec3
-		wmax      math3d.Vec3
-	}
-	invCell := 1.0 / float64(cellSize)
-	cells := make(map[cellKey]*cellAccum, 128)
-
+	sources := make([]render3d.StaticShadowSource, 0, len(r.scene.Instances))
 	for _, inst := range r.scene.Instances {
 		if inst.MeshID < 0 || inst.MeshID >= len(r.scene.Meshes) {
 			continue
@@ -844,93 +857,18 @@ func (r *Renderer) buildMergedShadowCells(cellSize float32) {
 			if wmax.Sub(wmin).Len() < 1.8 {
 				continue
 			}
-			pos := p.Mesh.Positions
-			idx := p.Mesh.Indices
-			if len(pos) == 0 {
-				continue
-			}
-			var triCount int
-			if len(idx) > 0 {
-				triCount = len(idx) / 3
-			} else {
-				triCount = len(pos) / 3
-			}
-			for t := range triCount {
-				var i0, i1, i2 uint32
-				if len(idx) > 0 {
-					i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
-				} else {
-					i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
-				}
-				if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
-					continue
-				}
-				wp0 := inst.World.TransformPoint(pos[i0])
-				wp1 := inst.World.TransformPoint(pos[i1])
-				wp2 := inst.World.TransformPoint(pos[i2])
-				cx := float64(wp0.X+wp1.X+wp2.X) * (1.0 / 3.0)
-				cz := float64(wp0.Z+wp1.Z+wp2.Z) * (1.0 / 3.0)
-				key := cellKey{
-					gx: int32(math.Floor(cx * invCell)),
-					gz: int32(math.Floor(cz * invCell)),
-				}
-				acc := cells[key]
-				if acc == nil {
-					acc = &cellAccum{
-						wmin: math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32},
-						wmax: math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32},
-					}
-					cells[key] = acc
-				}
-				base := uint32(len(acc.positions))
-				acc.positions = append(acc.positions, wp0, wp1, wp2)
-				acc.indices = append(acc.indices, base, base+1, base+2)
-				for _, wp := range [3]math3d.Vec3{wp0, wp1, wp2} {
-					if wp.X < acc.wmin.X {
-						acc.wmin.X = wp.X
-					}
-					if wp.Y < acc.wmin.Y {
-						acc.wmin.Y = wp.Y
-					}
-					if wp.Z < acc.wmin.Z {
-						acc.wmin.Z = wp.Z
-					}
-					if wp.X > acc.wmax.X {
-						acc.wmax.X = wp.X
-					}
-					if wp.Y > acc.wmax.Y {
-						acc.wmax.Y = wp.Y
-					}
-					if wp.Z > acc.wmax.Z {
-						acc.wmax.Z = wp.Z
-					}
-				}
-			}
+			sources = append(sources, render3d.StaticShadowSource{
+				Mesh:  p.Mesh,
+				World: inst.World,
+			})
 		}
 	}
-
-	r.shadowCells = make([]shadowCell, 0, len(cells))
-	for key, acc := range cells {
-		if len(acc.indices) == 0 {
-			continue
-		}
-		gm, err := render3d.UploadMesh(r.cx, r.dev, render3d.Mesh{
-			Positions: acc.positions,
-			Indices:   acc.indices,
-		}, render3d.MeshUpload{
-			Label:    fmt.Sprintf("street.shadow_cell_%d_%d", key.gx, key.gz),
-			Retained: true,
-		})
-		if err != nil {
-			continue
-		}
-		r.shadowCells = append(r.shadowCells, shadowCell{
-			mesh:     gm,
-			triCount: len(acc.indices) / 3,
-			worldMin: acc.wmin,
-			worldMax: acc.wmax,
-		})
+	grid, err := render3d.BuildStaticShadowGrid(r.cx, r.dev, sources, cellSize, true)
+	if err != nil {
+		fmt.Printf("BuildStaticShadowGrid err: %v\n", err)
+		return
 	}
+	r.shadowGrid = grid
 	r.shadowReady = false
 }
 
@@ -1020,18 +958,11 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 					if sp == nil {
 						continue
 					}
-					if shadowsEnabled && r.uploadDone && len(r.shadowCells) > 0 {
-						cFrustum := math3d.FrustumFromMat4(csmFrame.Cascades[ci].LightViewProj)
-						for i := range r.shadowCells {
-							sc := &r.shadowCells[i]
-							if !aabbInFrustum(cFrustum, sc.worldMin, sc.worldMax) {
-								continue
-							}
-							r.csm.DrawCaster(sp, sc.mesh, math3d.Mat4Identity())
-							perCascade[ci]++
-							totalShadowDraws++
-							totalShadowTris += sc.triCount
-						}
+					if shadowsEnabled && r.uploadDone && r.shadowGrid != nil {
+						d, tr := r.shadowGrid.DrawCascade(r.csm, sp, csmFrame.Cascades[ci].LightViewProj)
+						perCascade[ci] += d
+						totalShadowDraws += d
+						totalShadowTris += tr
 					}
 					sp.End()
 				}
@@ -1071,6 +1002,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		eye := cam.Pos
 		drawn := 0
 		mainTris := 0
+		var doubleList []int
 		var alphaList []int
 		var additiveList []int
 		for i := range r.drawables {
@@ -1083,15 +1015,8 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				if d.center.Sub(eye).LenSq() > 140.0*140.0 {
 					continue
 				}
-			} else if d.radius < 2.8 {
-				distSq := d.center.Sub(eye).LenSq()
-				maxDist := d.radius * 125.0
-				if maxDist < 75.0 {
-					maxDist = 75.0
-				}
-				if distSq > maxDist*maxDist {
-					continue
-				}
+			} else if d.radius < 2.8 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.008, 75.0) {
+				continue
 			}
 			switch d.blendKind {
 			case blendAlpha:
@@ -1101,11 +1026,28 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				additiveList = append(additiveList, i)
 				continue
 			}
+			if d.doubleSide {
+				doubleList = append(doubleList, i)
+				continue
+			}
 			pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
 			pass.SetBindGroup(baseColorGroup, d.texGroup)
 			d.mesh.Draw(pass)
 			drawn++
 			mainTris += d.triCount
+		}
+		if len(doubleList) > 0 && r.pipeDouble != nil && r.pipeDouble.Valid() {
+			pass.SetPipeline(r.pipeDouble)
+			pass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+			r.lights.Bind(pass)
+			for _, idx := range doubleList {
+				d := &r.drawables[idx]
+				pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
+				pass.SetBindGroup(baseColorGroup, d.texGroup)
+				d.mesh.Draw(pass)
+				drawn++
+				mainTris += d.triCount
+			}
 		}
 		if len(alphaList) > 0 && r.alphaPipe != nil && r.alphaPipe.Valid() {
 			pass.SetPipeline(r.alphaPipe)
