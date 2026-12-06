@@ -114,19 +114,20 @@ func (c *flyCamera) camera(aspect float32) scene3d.Camera {
 // Root mounts the full-window 3D street gpu.View, fly camera controls, and HUD.
 func Root(cx *core.Scope) core.Node {
 	cam := newFlyCamera()
-	exposureSig := core.NewSignal(cx, 1.15)
+	hourSig := core.NewSignal(cx, 17.5)
+	exposureSig := core.NewSignal(cx, 1.02)
 	fogSig := core.NewSignal(cx, true)
 	fpsSig := core.NewSignal(cx, 0.0)
-	statusSig := core.NewSignal(cx, "Loading playground_street_rt.glb (814 MB)...")
+	statusSig := core.NewSignal(cx, "Loading street + The Stack GLB...")
 	statsSig := core.NewSignal(cx, "—")
 	errSig := core.NewSignal(cx, "")
 
 	var loadedScene atomic.Pointer[streetScene]
 	var loadErr atomic.Pointer[string]
 
-	// Parse the 814 MB GLB off the UI/render goroutine so the window opens immediately.
+	// Parse the GLBs off the UI/render goroutine so the window opens immediately.
 	go func() {
-		sc, err := loadStreetGLB(defaultGLBPath, defaultSceneJSONPath)
+		sc, err := loadStreetGLB(defaultGLBPath, defaultTowerGLBPath, defaultSceneJSONPath)
 		if err != nil {
 			msg := err.Error()
 			loadErr.Store(&msg)
@@ -148,9 +149,18 @@ func Root(cx *core.Scope) core.Node {
 	setWalk := func() {
 		cam.setLookAt(math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0}, math3d.Vec3{X: -2.2, Y: 23.2, Z: 352.0}, 52)
 	}
+	applyTimePreset := func(hour float64) {
+		hourSig.Set(hour)
+		exposureSig.Set(sampleAtmosphere(hour).exposure)
+	}
 
 	cx.OnKey("1", setWalk)
 	cx.OnKey("2", setOverview)
+	cx.OnKey("3", func() { applyTimePreset(6.15) })
+	cx.OnKey("4", func() { applyTimePreset(13.5) })
+	cx.OnKey("5", func() { applyTimePreset(17.5) })
+	cx.OnKey("6", func() { applyTimePreset(18.75) })
+	cx.OnKey("7", func() { applyTimePreset(22.5) })
 	cx.OnKey("r", setWalk)
 
 	var renderer Renderer
@@ -287,6 +297,65 @@ func Root(cx *core.Scope) core.Node {
 						},
 					},
 					core.View{
+						Style: core.Style{Gap: 6},
+						Children: []core.Node{
+							core.View{
+								Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween},
+								Children: []core.Node{
+									core.Text{
+										Content: "TIME OF DAY",
+										Style:   core.Style{FontSize: 10, FontWeight: core.FontWeightSemibold, LetterSpacing: 0.8, Color: textMuted},
+									},
+									core.Text{
+										ContentFunc: func() string {
+											h := hourSig.Get()
+											return fmt.Sprintf("%s · %s", formatHour(h), phaseLabel(h))
+										},
+										Style: core.Style{FontSize: 11, FontFamily: ui.Mono, Color: textPrimary},
+									},
+								},
+							},
+							core.Dynamic(func(*core.Scope) core.Node {
+								cur := hourSig.Get()
+								btn := func(p timePreset) core.Node {
+									variant := ui.ButtonSecondary
+									if math.Abs(cur-p.Hour) < 0.45 {
+										variant = ui.ButtonPrimary
+									}
+									h := p.Hour
+									return ui.Button{
+										Text:    p.Label,
+										Variant: variant,
+										Size:    ui.SizeSmall,
+										Flex:    1,
+										OnPress: func() { applyTimePreset(h) },
+									}
+								}
+								return core.View{
+									Style: core.Style{Gap: 5},
+									Children: []core.Node{
+										core.View{
+											Style:    core.Style{Direction: core.Row, Gap: 5},
+											Children: []core.Node{btn(timePresets[0]), btn(timePresets[1]), btn(timePresets[2])},
+										},
+										core.View{
+											Style:    core.Style{Direction: core.Row, Gap: 5},
+											Children: []core.Node{btn(timePresets[3]), btn(timePresets[4])},
+										},
+									},
+								}
+							}),
+							ui.Slider{
+								Label:    "Time",
+								Min:      0.0,
+								Max:      24.0,
+								Step:     0.1,
+								Value:    hourSig.Get,
+								OnChange: hourSig.Set,
+							},
+						},
+					},
+					core.View{
 						Style: core.Style{Gap: 4},
 						Children: []core.Node{
 							core.View{
@@ -333,7 +402,7 @@ func Root(cx *core.Scope) core.Node {
 				},
 				Children: []core.Node{
 					core.Text{
-						Content: "Drag: Look  ·  WASD/Arrows: Move  ·  Q/E: Down/Up  ·  Shift: Fast  ·  1/2: Presets",
+						Content: "Drag: Look  ·  WASD: Move  ·  Q/E: Down/Up  ·  1/2: Views  ·  3-7: 朝霞/白天/晚霞/蓝调/深夜",
 						Style:   core.Style{FontSize: 11, Color: textMuted},
 					},
 				},
@@ -430,7 +499,7 @@ func Root(cx *core.Scope) core.Node {
 				h = 1
 			}
 			c := cam.camera(float32(w) / float32(h))
-			renderer.Draw(f, c, float32(exposureSig.Get()), fogSig.Get())
+			renderer.Draw(f, c, hourSig.Get(), float32(exposureSig.Get()), fogSig.Get())
 
 			frameTick++
 			if frameTick%15 == 0 {
