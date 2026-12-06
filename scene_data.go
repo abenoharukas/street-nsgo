@@ -20,10 +20,18 @@ import (
 )
 
 const (
-	defaultGLBPath       = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
-	defaultTowerGLBPath  = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
-	defaultSceneJSONPath = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
+	defaultRealtimeGLBPath = "/Users/raku/repos/blender-works/streets/native/out/playground_street_realtime.glb"
+	defaultGLBPath         = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
+	defaultTowerGLBPath    = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
+	defaultSceneJSONPath   = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
 )
+
+func resolveStreetGLBPath() string {
+	if _, err := os.Stat(defaultRealtimeGLBPath); err == nil {
+		return defaultRealtimeGLBPath
+	}
+	return defaultGLBPath
+}
 
 // SceneConfig mirrors streets/native/playground-scene.json.
 type SceneConfig struct {
