@@ -77,58 +77,58 @@ func DefaultAtmosphereKeyframes() []AtmosphereKeyframe {
 	return []AtmosphereKeyframe{
 		{
 			Hour: 0.0, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
-			HemiIntensity: 0.62, FogColor: "1b2f54", Exposure: 1.15, EnvIntensity: 0.58, GlowStrength: 0.12,
+			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "3c5c96", HemiGround: "242026",
+			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.12,
 		},
 		{
 			Hour: 4.75, Zenith: "0e1d44", MidSky: "243568", Horizon: "4e4872",
-			GlowColor: "c9686b", SunColor: "ff9668", HemiSky: "485888", HemiGround: "242634",
-			HemiIntensity: 0.58, FogColor: "2c3658", Exposure: 1.10, EnvIntensity: 0.54, GlowStrength: 0.30,
+			GlowColor: "c9686b", SunColor: "ff9668", HemiSky: "425482", HemiGround: "242028",
+			HemiIntensity: 0.34, FogColor: "2c3658", Exposure: 1.08, EnvIntensity: 0.44, GlowStrength: 0.30,
 		},
 		{
 			Hour: 6.15, Zenith: "162c72", MidSky: "9c4b7a", Horizon: "ff9254",
 			GlowColor: "ffb56b", SunColor: "ff9d52", HemiSky: "e89d8c", HemiGround: "3b2e2c",
-			HemiIntensity: 0.52, FogColor: "df9472", Exposure: 0.98, EnvIntensity: 0.58, GlowStrength: 1.0,
+			HemiIntensity: 0.46, FogColor: "df9472", Exposure: 0.98, EnvIntensity: 0.54, GlowStrength: 1.0,
 		},
 		{
 			Hour: 8.25, Zenith: "093e9c", MidSky: "1e6fe0", Horizon: "85c6f8",
 			GlowColor: "ffe8bd", SunColor: "ffe7bf", HemiSky: "7ab8ff", HemiGround: "33302c",
-			HemiIntensity: 0.50, FogColor: "8ec4f2", Exposure: 0.92, EnvIntensity: 0.54, GlowStrength: 0.55,
+			HemiIntensity: 0.48, FogColor: "8ec4f2", Exposure: 0.92, EnvIntensity: 0.54, GlowStrength: 0.55,
 		},
 		{
 			Hour: 11.5, Zenith: "06358f", MidSky: "1664d9", Horizon: "72baf7",
 			GlowColor: "fff2d6", SunColor: "fff2da", HemiSky: "72b3ff", HemiGround: "2f2c29",
-			HemiIntensity: 0.48, FogColor: "86bef0", Exposure: 0.88, EnvIntensity: 0.52, GlowStrength: 0.45,
+			HemiIntensity: 0.46, FogColor: "86bef0", Exposure: 0.88, EnvIntensity: 0.52, GlowStrength: 0.45,
 		},
 		{
 			Hour: 13.5, Zenith: "06348c", MidSky: "1562d6", Horizon: "74bcf7",
 			GlowColor: "fff0d2", SunColor: "fff0d4", HemiSky: "70b2ff", HemiGround: "2e2b28",
-			HemiIntensity: 0.48, FogColor: "84bcf0", Exposure: 0.88, EnvIntensity: 0.52, GlowStrength: 0.50,
+			HemiIntensity: 0.46, FogColor: "84bcf0", Exposure: 0.88, EnvIntensity: 0.52, GlowStrength: 0.50,
 		},
 		{
 			Hour: 16.0, Zenith: "0d3c94", MidSky: "2c6ec9", Horizon: "aac9e8",
 			GlowColor: "ffd18c", SunColor: "ffd99e", HemiSky: "8bb8f0", HemiGround: "36302b",
-			HemiIntensity: 0.50, FogColor: "a8bfd9", Exposure: 0.92, EnvIntensity: 0.55, GlowStrength: 0.72,
+			HemiIntensity: 0.48, FogColor: "a8bfd9", Exposure: 0.92, EnvIntensity: 0.55, GlowStrength: 0.72,
 		},
 		{
 			Hour: 17.5, Zenith: "162566", MidSky: "c8443c", Horizon: "ff9636",
 			GlowColor: "ffb84d", SunColor: "ff782e", HemiSky: "d97e6a", HemiGround: "332420",
-			HemiIntensity: 0.52, FogColor: "d97d54", Exposure: 1.02, EnvIntensity: 0.62, GlowStrength: 1.10,
+			HemiIntensity: 0.44, FogColor: "d97d54", Exposure: 1.00, EnvIntensity: 0.54, GlowStrength: 1.10,
 		},
 		{
 			Hour: 18.75, Zenith: "071b56", MidSky: "1444a6", Horizon: "3c76cf",
-			GlowColor: "4a7cd6", SunColor: "7aa8f5", HemiSky: "588cf0", HemiGround: "252c44",
-			HemiIntensity: 0.68, FogColor: "294d8f", Exposure: 1.12, EnvIntensity: 0.72, GlowStrength: 0.08,
+			GlowColor: "4a7cd6", SunColor: "7aa8f5", HemiSky: "4c7ce4", HemiGround: "2c2428",
+			HemiIntensity: 0.34, FogColor: "294d8f", Exposure: 1.08, EnvIntensity: 0.48, GlowStrength: 0.08,
 		},
 		{
 			Hour: 20.1, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
-			HemiIntensity: 0.62, FogColor: "1b2f54", Exposure: 1.15, EnvIntensity: 0.58, GlowStrength: 0.14,
+			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "3c5c96", HemiGround: "242026",
+			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.14,
 		},
 		{
 			Hour: 24.0, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
-			HemiIntensity: 0.62, FogColor: "1b2f54", Exposure: 1.15, EnvIntensity: 0.58, GlowStrength: 0.12,
+			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "3c5c96", HemiGround: "242026",
+			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.12,
 		},
 	}
 }
@@ -200,7 +200,7 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 			Y: float32(math.Sin(el)),
 			Z: float32(-math.Cos(el) * math.Cos(az)),
 		}.Norm()
-		sunIntensity = 0.48
+		sunIntensity = 0.18
 		sunDisc = 0.0
 	}
 
@@ -233,9 +233,9 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 	}
 }
 
-// EncodeAtmosphereUniform packs an [AtmosphereState], fog range, exposure, and camera basis
+// EncodeAtmosphereUniform packs an [AtmosphereState], fog range, exposure, rain state, and camera basis
 // into a 192-byte GPU uniform block matching [AtmosphereWGSLAt] and [SkyDomePipeline].
-func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool) []byte {
+func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool, rainAmount, rainTime float32) []byte {
 	if len(dst) < AtmosphereUniformSize {
 		dst = make([]byte, AtmosphereUniformSize)
 	}
@@ -267,9 +267,9 @@ func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Came
 		fogNear, fogFar, exposure, fogFlag,
 		state.Zenith.X, state.Zenith.Y, state.Zenith.Z, state.EnvIntensity,
 		state.MidSky.X, state.MidSky.Y, state.MidSky.Z, state.HemiIntensity,
-		state.Horizon.X, state.Horizon.Y, state.Horizon.Z, 0,
+		state.Horizon.X, state.Horizon.Y, state.Horizon.Z, rainAmount,
 		state.GlowColor.X, state.GlowColor.Y, state.GlowColor.Z, state.GlowStrength,
-		state.HemiSky.X, state.HemiSky.Y, state.HemiSky.Z, 0,
+		state.HemiSky.X, state.HemiSky.Y, state.HemiSky.Z, rainTime,
 		state.HemiGround.X, state.HemiGround.Y, state.HemiGround.Z, 0,
 		state.SunDir.X, state.SunDir.Y, state.SunDir.Z, state.SunDisc,
 		camFwd.X, camFwd.Y, camFwd.Z, 0,
@@ -434,14 +434,79 @@ type SkyDomeOptions struct {
 	Retained    bool
 }
 
+const proceduralRainOverlayWGSL = atmosphereStructAndHelpersWGSL + `
+@group(0) @binding(0) var<uniform> atmo: AtmosphereUniform;
+
+struct RainOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) ndc: vec2<f32>,
+}
+
+@vertex
+fn vs_rain(@builtin(vertex_index) vid: u32) -> RainOut {
+	var pos = vec2<f32>(-1.0, -1.0);
+	if (vid == 1u) {
+		pos = vec2<f32>(3.0, -1.0);
+	} else if (vid == 2u) {
+		pos = vec2<f32>(-1.0, 3.0);
+	}
+	var out: RainOut;
+	out.clip = vec4<f32>(pos, 0.0, 1.0);
+	out.ndc = pos;
+	return out;
+}
+
+fn rain_hash12(p: vec2<f32>) -> f32 {
+	var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+	p3 = p3 + dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+fn rain_layer(uv: vec2<f32>, t: f32, cols: f32, rows: f32, speed: f32, slant: f32, seed: f32) -> f32 {
+	let p = vec2<f32>(uv.x * cols + uv.y * slant * cols, uv.y * rows + t * speed);
+	let id = floor(p);
+	let f = fract(p);
+	let h = rain_hash12(id + vec2<f32>(seed, seed * 1.7));
+	let h2 = rain_hash12(id * 1.37 + vec2<f32>(seed * 3.1, 7.3));
+	if (h < 0.84) {
+		return 0.0;
+	}
+	let x_center = 0.20 + 0.60 * h2;
+	let dx = abs(f.x - x_center);
+	let width = smoothstep(0.024, 0.0, dx);
+	let len_mask = smoothstep(0.08, 0.38, f.y) * smoothstep(0.96, 0.48, f.y);
+	return width * len_mask * (0.40 + 0.60 * fract(h * 19.7));
+}
+
+@fragment
+fn fs_rain(in: RainOut) -> @location(0) vec4<f32> {
+	let rain_amt = atmo.sky_horizon.w;
+	if (rain_amt <= 0.01) {
+		discard;
+	}
+	let uv = in.ndc * 0.5 + 0.5;
+	let t = atmo.hemi_sky.w;
+	var streak = 0.0;
+	streak = streak + rain_layer(uv, t, 140.0, 9.0, 5.2, 0.045, 1.0) * 0.42;
+	streak = streak + rain_layer(uv, t, 220.0, 13.0, 6.8, 0.055, 13.0) * 0.32;
+	let alpha = clamp(streak * rain_amt * 0.14, 0.0, 0.14);
+	if (alpha <= 0.002) {
+		discard;
+	}
+	let drop_col = vec3<f32>(0.62, 0.72, 0.88) + atmo.glow_color.rgb * 0.14;
+	return vec4<f32>(drop_col, alpha);
+}
+`
+
 // SkyDome owns the GPU uniform buffer and fullscreen pipeline for a 3D procedural atmosphere sky dome.
 // Its [Buffer] can also be bound into scene shaders via [AtmosphereWGSLAt].
 type SkyDome struct {
-	buf     *gpu.Buffer
-	layout  *gpu.BindGroupLayout
-	bg      *gpu.BindGroup
-	pipe    *gpu.Pipeline
-	scratch [AtmosphereUniformSize]byte
+	buf      *gpu.Buffer
+	layout   *gpu.BindGroupLayout
+	bg       *gpu.BindGroup
+	pipe     *gpu.Pipeline
+	rainPipe *gpu.Pipeline
+	scratch  [AtmosphereUniformSize]byte
 }
 
 // NewSkyDome creates a reusable procedural sky dome pipeline and uniform buffer on dev.
@@ -495,6 +560,10 @@ func NewSkyDome(cx *core.Scope, dev *gpu.Device, opts SkyDomeOptions) (*SkyDome,
 	if err != nil {
 		return nil, fmt.Errorf("render3d: compile sky dome wgsl: %w", err)
 	}
+	rainMod, err := gpu.CompileWGSL(proceduralRainOverlayWGSL)
+	if err != nil {
+		return nil, fmt.Errorf("render3d: compile rain wgsl: %w", err)
+	}
 	samples := opts.SampleCount
 	if samples <= 0 {
 		samples = 1
@@ -522,7 +591,31 @@ func NewSkyDome(cx *core.Scope, dev *gpu.Device, opts SkyDomeOptions) (*SkyDome,
 	if err != nil {
 		return nil, fmt.Errorf("render3d: create sky dome pipeline: %w", err)
 	}
-	return &SkyDome{buf: buf, layout: layout, bg: bg, pipe: pipe}, nil
+	rainPipe, err := dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:       label + ".rain_pipe",
+		Layouts:     []*gpu.BindGroupLayout{layout},
+		Vertex:      gpu.ShaderStage{Module: rainMod, EntryPoint: "vs_rain"},
+		Fragment:    gpu.ShaderStage{Module: rainMod, EntryPoint: "fs_rain"},
+		SampleCount: samples,
+		Primitive: gpu.PrimitiveState{
+			Topology: gpu.TopologyTriangleList,
+			CullMode: gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       depthFmt,
+			DepthWrite:   false,
+			DepthCompare: gpu.CompareAlways,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    colorFmt,
+			Blend:     gpu.BlendAlpha(),
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("render3d: create rain pipeline: %w", err)
+	}
+	return &SkyDome{buf: buf, layout: layout, bg: bg, pipe: pipe, rainPipe: rainPipe}, nil
 }
 
 // Buffer returns the underlying 192-byte [AtmosphereUniform] GPU buffer for sharing with scene shaders.
@@ -539,11 +632,11 @@ func (s *SkyDome) Valid() bool {
 }
 
 // Update writes the evaluated atmosphere and camera basis into the GPU uniform buffer.
-func (s *SkyDome) Update(dev *gpu.Device, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool) {
+func (s *SkyDome) Update(dev *gpu.Device, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool, rainAmount, rainTime float32) {
 	if s == nil || dev == nil || !s.buf.Valid() {
 		return
 	}
-	data := EncodeAtmosphereUniform(s.scratch[:], state, cam, aspect, fogNear, fogFar, exposure, fogEnabled)
+	data := EncodeAtmosphereUniform(s.scratch[:], state, cam, aspect, fogNear, fogFar, exposure, fogEnabled, rainAmount, rainTime)
 	dev.WriteBuffer(s.buf, 0, data)
 }
 
@@ -553,6 +646,16 @@ func (s *SkyDome) Draw(pass *gpu.RenderPass) {
 		return
 	}
 	pass.SetPipeline(s.pipe)
+	pass.SetBindGroup(0, s.bg)
+	pass.Draw(3, 0)
+}
+
+// DrawRain renders the animated falling rain streaks overlay into pass.
+func (s *SkyDome) DrawRain(pass *gpu.RenderPass) {
+	if !s.Valid() || s.rainPipe == nil || !s.rainPipe.Valid() || pass == nil {
+		return
+	}
+	pass.SetPipeline(s.rainPipe)
 	pass.SetBindGroup(0, s.bg)
 	pass.Draw(3, 0)
 }

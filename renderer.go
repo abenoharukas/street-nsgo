@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -34,7 +33,7 @@ struct PBRDrawUniform {
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
-` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + `
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -73,37 +72,74 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let dist = length(to_eye);
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
 	let shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
+	let stack_occ = eval_stack_interior_occlusion(in.world_pos, in.world_normal);
+	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	let eff_shadow = mix(shadow_vis, 1.0, night_t * 0.85);
 
-	var lit = shade_pbr_shadowed(
+	let wet_info = eval_wet_pavement(in.world_pos, normalize(in.world_normal));
+	let eff_normal = wet_info.xyz;
+	let wet_f = wet_info.w;
+	let eff_base = base_color * mix(1.0, 0.42, wet_f);
+	let wet_r = mix(0.20, 0.055, wet_f);
+	let eff_rough = mix(pbr_draw.pbr_params.y, min(pbr_draw.pbr_params.y, wet_r), wet_f);
+	let ibl_rough = mix(pbr_draw.pbr_params.y, max(pbr_draw.pbr_params.y * 0.68, 0.38), wet_f);
+
+	let direct_lit = shade_pbr_shadowed(
+		in.world_pos,
+		eff_normal,
+		view_dir,
+		eff_base,
+		pbr_draw.pbr_params.x,
+		eff_rough,
+		eff_shadow * stack_occ,
+	);
+	let ibl_lit = eval_hemisphere_ibl(
+		eff_normal,
+		view_dir,
+		eff_base,
+		pbr_draw.pbr_params.x,
+		ibl_rough,
+	) * mix(stack_occ, 1.0, 0.16);
+	let stack_lit = eval_stack_lights(
 		in.world_pos,
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-		shadow_vis,
-	) + eval_hemisphere_ibl(
+	);
+	let street_lit = eval_street_lights(
+		in.world_pos,
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) + pbr_draw.emissive.rgb * em_texel.rgb * atmo.fog_color.w;
+		dist,
+	);
+	let corridor_gi = eval_street_corridor_gi(
+		in.world_pos,
+		eff_normal,
+		view_dir,
+		eff_base,
+		pbr_draw.pbr_params.x,
+		dist,
+		wet_f,
+	);
 
+	// Apply soft highlight roll-off only to self-emissive sign/window textures so signage text
+	// never blows out, while real 3D PBR illumination on walls, ceilings, floors & mullions keeps full HDR contrast.
+	let em_raw = pbr_draw.emissive.rgb * em_texel.rgb * atmo.fog_color.w;
+	let em_luma = dot(em_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let em_soft = em_raw / (1.0 + em_luma * 0.42 * night_t);
+
+	var lit = direct_lit + ibl_lit + stack_lit + street_lit + corridor_gi + em_soft;
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
 	let exposed = lit * atmo.params.z;
-	// Soft luminance-preserving shoulder + hard night brightness ceiling so signs/windows
-	// keep crisp lettering and warm color saturation instead of clipping to harsh pure white.
-	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
-	let max_lin = mix(1.0, 0.72, night_t);
-	let mapped_raw = aces_tonemap(exposed);
-	let luma = dot(mapped_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let luma_cap = (luma * max_lin) / max(luma + max_lin * 0.45, 0.0001);
-	let mapped = mapped_raw * select(1.0, min(luma_cap / max(luma, 0.0001), 1.0), luma > 0.0001);
-	let srgb = min(linear_to_srgb(mapped), vec3<f32>(0.90, 0.90, 0.90));
-	// Gentle capped HDR energy for soft Bloom halo without ever overexposing sign faces.
-	let hdr_boost = min(max(exposed - vec3<f32>(1.15, 1.15, 1.15), vec3<f32>(0.0, 0.0, 0.0)) * 0.14, vec3<f32>(0.22, 0.22, 0.22));
+	let mapped = aces_tonemap(exposed);
+	let srgb = min(linear_to_srgb(mapped), vec3<f32>(0.97, 0.97, 0.97));
+	let hdr_boost = min(max(exposed - vec3<f32>(1.05, 1.05, 1.05), vec3<f32>(0.0, 0.0, 0.0)) * 0.18, vec3<f32>(0.28, 0.28, 0.28));
 	return vec4<f32>(srgb + hdr_boost, 1.0);
 }
 `
@@ -124,6 +160,27 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
 	let shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
 
+	let glass_scatter = eval_stack_glass_scatter(in.world_pos, in.world_normal, view_dir) +
+		eval_street_glass_glow(in.world_pos, in.world_normal, view_dir);
+	let stack_glass_lit = eval_stack_lights(
+		in.world_pos,
+		in.world_normal,
+		view_dir,
+		base_color,
+		pbr_draw.pbr_params.x,
+		pbr_draw.pbr_params.y,
+	) * 0.45;
+	let street_glass_lit = eval_street_lights(
+		in.world_pos,
+		in.world_normal,
+		view_dir,
+		base_color,
+		pbr_draw.pbr_params.x,
+		pbr_draw.pbr_params.y,
+		dist,
+	) * 0.65;
+
+	let night_glass_ibl = mix(1.0, 0.55, clamp(atmo.fog_color.w / 1.25, 0.0, 1.0));
 	var lit = shade_pbr_shadowed(
 		in.world_pos,
 		in.world_normal,
@@ -138,7 +195,7 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) + pbr_draw.emissive.rgb * em_texel.rgb * atmo.fog_color.w;
+	) * night_glass_ibl + stack_glass_lit + street_glass_lit + glass_scatter + pbr_draw.emissive.rgb * em_texel.rgb * atmo.fog_color.w;
 
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
@@ -182,6 +239,70 @@ fn fs_blend(in: VertexOut) -> @location(0) vec4<f32> {
 }
 `
 
+// streetLanternShaderWGSL renders translucent paper chochin lanterns with an internal center
+// point-bulb hot core, warm amber-orange falloff toward the rims and caps, and crisp ink lettering.
+var streetLanternShaderWGSL = streetShaderCommonWGSL + `
+@fragment
+fn fs_lantern(in: VertexOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(base_tex, base_samp, in.uv);
+	if (texel.a < 0.45) {
+		discard;
+	}
+	let base_color = pbr_draw.base_color.rgb * texel.rgb;
+	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
+	let dist = length(to_eye);
+	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
+	let shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
+	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+
+	// Keep outer surface lighting subtle at night so the lantern is lit from inside by its center bulb,
+	// not washed out into a flat white electronic shell by its own external street light.
+	let direct_lit = shade_pbr_shadowed(
+		in.world_pos,
+		in.world_normal,
+		view_dir,
+		base_color,
+		pbr_draw.pbr_params.x,
+		pbr_draw.pbr_params.y,
+		shadow_vis,
+	);
+	let ibl_lit = eval_hemisphere_ibl(
+		in.world_normal,
+		view_dir,
+		base_color,
+		pbr_draw.pbr_params.x,
+		pbr_draw.pbr_params.y,
+	) * mix(1.0, 0.45, night_t);
+
+	// Single pinpoint bulb suspended at the exact center inside the curved washi lantern:
+	// r2 measures angular/vertical distance away from the center bulb line-of-sight.
+	let n = normalize(in.world_normal);
+	let facing = clamp(abs(dot(n, view_dir)), 0.0, 1.0);
+	let uv_dy = abs(fract(in.uv.y) * 2.0 - 1.0);
+	let vert_off = max(abs(n.y), uv_dy * 0.65);
+	let r2 = (1.0 - facing) * 2.2 + vert_off * vert_off * 2.0;
+
+	// Tight pinpoint bulb core at the very center + smooth natural falloff across the washi paper.
+	let bulb = exp(-r2 * 10.5);
+	let scatter = 1.0 / (1.0 + r2 * 3.4);
+
+	// Warm translucent paper gradient: bright center bulb, rich warm-cream mid body, darker amber rims.
+	let paper_glow = base_color * vec3<f32>(1.0, 0.80, 0.52) * (0.18 + 0.78 * scatter);
+	let bulb_hot = base_color * vec3<f32>(1.0, 0.96, 0.85) * (bulb * 2.90);
+	let lantern_em = (paper_glow + bulb_hot) * atmo.fog_color.w;
+
+	var lit = direct_lit + ibl_lit + lantern_em;
+	lit = apply_aerial_fog(lit, dist, view_dir);
+
+	let exposed = lit * atmo.params.z;
+	let mapped = aces_tonemap(exposed);
+	let srgb = linear_to_srgb(mapped);
+	// Soft bloom concentrated at the center bulb spot, zero harsh wash on the outer paper rims.
+	let hdr_boost = base_color * vec3<f32>(1.0, 0.92, 0.74) * (bulb * night_t * 0.38);
+	return vec4<f32>(srgb + hdr_boost, 1.0);
+}
+`
+
 type uploadedPrimitive struct {
 	mesh       *render3d.GPUMesh
 	materialID int
@@ -210,6 +331,9 @@ type gpuDrawable struct {
 	triCount   int
 	castShadow bool
 	isFoliage  bool
+	isEmissive bool
+	isLantern  bool
+	isTower    bool
 	doubleSide bool
 	blendKind  uint8
 }
@@ -241,35 +365,41 @@ type Renderer struct {
 	cx  *core.Scope
 	dev *gpu.Device
 
-	camBuf     *render3d.CameraBuffer
-	lights     *render3d.GPULightBuffer
-	skyDome    *SkyDome
-	csm        *render3d.CascadedShadowMap
-	csmCfg     render3d.CSMConfig
-	msaa       *render3d.MSAATarget
-	post       *render3d.PostStack3D
-	drawLayout *gpu.BindGroupLayout
-	texLayout  *gpu.BindGroupLayout
-	pipe       *gpu.Pipeline
-	pipeDouble *gpu.Pipeline
-	alphaPipe  *gpu.Pipeline
-	blendPipe  *gpu.Pipeline
+	camBuf      *render3d.CameraBuffer
+	lights      *render3d.GPULightBuffer
+	skyDome     *SkyDome
+	csm         *render3d.CascadedShadowMap
+	csmCfg      render3d.CSMConfig
+	msaa        *render3d.MSAATarget
+	post        *render3d.PostStack3D
+	drawLayout  *gpu.BindGroupLayout
+	texLayout   *gpu.BindGroupLayout
+	pipe        *gpu.Pipeline
+	pipeDouble  *gpu.Pipeline
+	lanternPipe *gpu.Pipeline
+	alphaPipe   *gpu.Pipeline
+	blendPipe   *gpu.Pipeline
 
 	sampler  *render3d.GPUSampler
 	whiteTex *render3d.GPUTexture
 	whiteBG  *gpu.BindGroup
 
-	gpuTexs    []*render3d.GPUTexture
-	pairBGs    map[texPairKey]*gpu.BindGroup
-	meshes     [][]uploadedPrimitive
-	drawables  []gpuDrawable
-	shadowGrid *render3d.StaticShadowGrid
-	occ        *render3d.OcclusionBuffer
-	occluders  []occluderCell
-	visOcc     []render3d.Occluder
-	stackLights []stackLightEntry
-	stackLightsReady bool
-	lastStackLightHour float64
+	gpuTexs             []*render3d.GPUTexture
+	pairBGs             map[texPairKey]*gpu.BindGroup
+	meshes              [][]uploadedPrimitive
+	drawables           []gpuDrawable
+	shadowGrid          *render3d.StaticShadowGrid
+	occ                 *render3d.OcclusionBuffer
+	occluders           []occluderCell
+	visOcc              []render3d.Occluder
+	stackSys            *stackLightSystem
+	streetSys           *streetLightSystem
+	stackLights         []stackLightEntry
+	stackLightsReady    bool
+	lastStackLightHour  float64
+	streetLightsReady   bool
+	lastStreetLightHour float64
+	lastStreetLightCam  math3d.Vec3
 
 	// Dirty tracking for static-scene CSM reuse when camera & sun are stationary.
 	shadowReady       bool
@@ -305,12 +435,14 @@ type Renderer struct {
 	fogFar       float32
 	lastDrawn    int
 	lastTotal    int
+	startTime    time.Time
 }
 
 // SetupCore initializes the shared pipeline, camera, light, and fallback resources.
 func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	r.cx = cx
 	r.dev = dev
+	r.startTime = time.Now()
 
 	cb, err := render3d.NewCameraBuffer(cx, dev)
 	if err != nil {
@@ -412,6 +544,15 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("sky dome: %w", err)
 	}
 
+	r.stackSys, err = NewStackLightSystem(cx, dev)
+	if err != nil {
+		return fmt.Errorf("stack light system: %w", err)
+	}
+	r.streetSys, err = NewStreetLightSystem(cx, dev)
+	if err != nil {
+		return fmt.Errorf("street light system: %w", err)
+	}
+
 	r.texLayout, err = dev.CreateBindGroupLayoutDesc(cx, gpu.BindGroupLayoutDesc{
 		Label: "street.tex_env_csm",
 		Entries: []gpu.BindGroupLayoutEntry{
@@ -422,6 +563,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 4, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
 			{Binding: 5, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
 			{Binding: 6, Visibility: gpu.StageFragment, Type: gpu.BindingComparisonSampler},
+			{Binding: 7, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
+			{Binding: 8, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
 		},
 		Retained: true,
 	})
@@ -458,6 +601,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 4, Buffer: r.csm.UniformBuffer(), Size: render3d.CSMUniformSize},
 			{Binding: 5, Texture: r.csm.DepthTexture()},
 			{Binding: 6, Sampler: r.csm.Sampler()},
+			{Binding: 7, Buffer: r.stackSys.Buffer(), Size: StackLightUniformSize},
+			{Binding: 8, Buffer: r.streetSys.Buffer(), Size: StreetLightUniformSize},
 		},
 	})
 	if err != nil {
@@ -475,6 +620,10 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	blendMod, err := gpu.CompileWGSL(streetBlendShaderWGSL)
 	if err != nil {
 		return fmt.Errorf("compile blend wgsl: %w", err)
+	}
+	lanternMod, err := gpu.CompileWGSL(streetLanternShaderWGSL)
+	if err != nil {
+		return fmt.Errorf("compile lantern wgsl: %w", err)
 	}
 	layouts := make([]*gpu.BindGroupLayout, baseColorGroup+1)
 	layouts[render3d.CameraGroup] = r.camBuf.Layout()
@@ -535,6 +684,31 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	})
 	if err != nil {
 		return fmt.Errorf("create double-sided pipeline: %w", err)
+	}
+	r.lanternPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.lantern_pbr",
+		Layouts:       layouts,
+		Vertex:        gpu.ShaderStage{Module: lanternMod, EntryPoint: "vs_main"},
+		Fragment:      gpu.ShaderStage{Module: lanternMod, EntryPoint: "fs_lantern"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		SampleCount:   sceneSamples,
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       sceneDepthFmt,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    sceneColorFmt,
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create lantern pipeline: %w", err)
 	}
 	r.alphaPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.alpha_pbr",
@@ -599,6 +773,9 @@ func (r *Renderer) AttachScene(sc *streetScene) {
 	r.pairBGs = make(map[texPairKey]*gpu.BindGroup)
 	r.meshes = make([][]uploadedPrimitive, len(sc.Meshes))
 	r.drawables = nil
+	r.stackLights = nil
+	r.stackLightsReady = false
+	r.streetLightsReady = false
 	r.shadowGrid = nil
 	r.shadowReady = false
 	r.shadowLogged = false
@@ -748,6 +925,8 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 								{Binding: 4, Buffer: r.csm.UniformBuffer(), Size: render3d.CSMUniformSize},
 								{Binding: 5, Texture: r.csm.DepthTexture()},
 								{Binding: 6, Sampler: r.csm.Sampler()},
+								{Binding: 7, Buffer: r.stackSys.Buffer(), Size: StackLightUniformSize},
+								{Binding: 8, Buffer: r.streetSys.Buffer(), Size: StreetLightUniformSize},
 							},
 						}); err != nil {
 							fmt.Printf("CreateBindGroupDesc pair_%d_%d err: %v\n", key.base, key.em, err)
@@ -788,6 +967,8 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			blendKind := blendOpaque
 			castShadow := true
 			isFoliage := false
+			isEmissive := false
+			isLantern := false
 			doubleSide := false
 			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
 				sm := r.scene.Materials[up.materialID]
@@ -808,6 +989,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				isFoliage = strings.Contains(nameLower, "flower") ||
 					strings.Contains(nameLower, "foliage") ||
 					strings.Contains(nameLower, "hedge")
+				isLantern = blendKind == blendOpaque && (strings.Contains(nameLower, "lantern") || strings.Contains(nameLower, "chochin"))
+				isEmissive = sm.PBR.Emissive.LenSq() > 0.01 || sm.EmissiveTexIdx >= 0 || isLantern ||
+					strings.Contains(nameLower, "shop3d") || strings.Contains(nameLower, "lamp")
 			}
 			db, err := render3d.NewPBRDrawBuffer(r.cx, r.dev, r.drawLayout, render3d.NewPBRDrawUniform(inst.World, mat), true)
 			if err != nil {
@@ -817,15 +1001,8 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
 				matName := r.scene.Materials[up.materialID].Name
 				if isStackGroupedLight(matName) {
-					em := mat.Emissive
-					maxC := max(em.X, max(em.Y, em.Z))
-					if maxC > 1e-4 {
-						em = em.Scale(1.0 / maxC)
-					} else if strings.HasPrefix(matName, "Stack_Light_Daylight") {
-						em = math3d.Vec3{X: 0.90, Y: 0.95, Z: 1.0}
-					} else if strings.HasPrefix(matName, "Stack_Light_Warm") || strings.HasPrefix(matName, "Stack_Mall_Glow") {
-						em = math3d.Vec3{X: 1.0, Y: 0.90, Z: 0.72}
-					} else {
+					em, _ := stackCircuitColor(matName, mat.Emissive)
+					if matName == "Stack_Ceiling_Slab" {
 						em = mat.BaseColor
 					}
 					r.stackLights = append(r.stackLights, stackLightEntry{
@@ -840,6 +1017,7 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			wmin, wmax := transformAABB(inst.World, up.localMin, up.localMax)
 			center := wmin.Add(wmax).Scale(0.5)
 			diag := wmax.Sub(wmin).Len()
+			isTower := r.nextDrawable >= r.scene.TowerInstStart
 			r.drawables = append(r.drawables, gpuDrawable{
 				mesh:       up.mesh,
 				texGroup:   up.texGroup,
@@ -853,6 +1031,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				triCount:   up.triCount,
 				castShadow: castShadow,
 				isFoliage:  isFoliage,
+				isEmissive: isEmissive,
+				isLantern:  isLantern,
+				isTower:    isTower,
 				doubleSide: doubleSide,
 				blendKind:  blendKind,
 			})
@@ -865,10 +1046,17 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	cur := r.nextTex + r.nextMesh + r.nextDrawable
 	if total == 0 || cur >= total {
 		r.uploadDone = true
+		if r.stackSys != nil {
+			r.stackSys.BuildFromScene(r.scene)
+		}
+		if r.streetSys != nil {
+			r.streetSys.BuildFromScene(r.scene)
+		}
 		r.buildMergedShadowCells(64.0)
 		occTris := r.buildOccluders(64.0)
-		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d occluder cells (%d tris), %d Stack light circuits, %d texs, %d meshes\n",
-			len(r.drawables), r.shadowGrid.CellCount(), len(r.occluders), occTris, len(r.stackLights), len(r.gpuTexs), len(r.meshes))
+		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d occluder cells (%d tris), Stack %d 3D lights, Street %d 3D lights (lamps:%d lanterns:%d windows:%d shops:%d signs:%d)\n",
+			len(r.drawables), r.shadowGrid.CellCount(), len(r.occluders), occTris, r.stackSys.ClusterCount(), r.streetSys.TotalCount(),
+			r.streetSys.counts[streetKindLamp], r.streetSys.counts[streetKindLantern], r.streetSys.counts[streetKindWindow], r.streetSys.counts[streetKindShop], r.streetSys.counts[streetKindSign])
 		return 1, true
 	}
 	return float64(cur) / float64(total), false
@@ -1081,7 +1269,7 @@ func (r *Renderer) buildOccluders(cellSize float32) int {
 }
 
 // Draw renders CSM shadows, the 3D sky dome, visible street drawables, and PostStack3D (SSAO + Bloom).
-func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, exposure float32, fogEnabled, shadowsEnabled, postFXEnabled bool) {
+func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, exposure float32, fogEnabled, shadowsEnabled, postFXEnabled, rainEnabled bool) {
 	if r.pipe == nil || !r.pipe.Valid() || frame == nil || r.post == nil || !r.post.Valid() || r.msaa == nil || !r.msaa.Valid() {
 		return
 	}
@@ -1108,8 +1296,8 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	// Boost sunlit contrast slightly so shadowed vs sunlit facades read with crisp depth.
 	dirIntensity := atmo.SunIntensity * 1.25
 
-	// Build dynamic directional light (sun or moon) and scaled nearest-16 point lights.
-	// Ambient is set to 0 because fs_main/fs_alpha compute hemisphere diffuse + sky-IBL specular.
+	// Build dynamic directional light (sun or moon). All Shotengai streetlamps, lanterns,
+	// lit windows, 1F shop lights & signs are evaluated via the 6x24 XZ grid in streetSys.
 	rig := render3d.LightRig{
 		Directional: []render3d.DirectionalLight{{
 			Direction: lightDir,
@@ -1117,35 +1305,19 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			Intensity: dirIntensity,
 		}},
 	}
-	if len(r.allPoints) > 0 {
-		eye := cam.Pos
-		type indexedDist struct {
-			idx  int
-			dist float32
-		}
-		dists := make([]indexedDist, len(r.allPoints))
-		for i, pt := range r.allPoints {
-			dists[i] = indexedDist{idx: i, dist: pt.Position.Sub(eye).LenSq()}
-		}
-		sort.Slice(dists, func(i, j int) bool { return dists[i].dist < dists[j].dist })
-		n := min(len(dists), render3d.MaxPointLights)
-		rig.Point = make([]render3d.PointLight, n)
-		ptScale := clamp01(atmo.NightGlow / 1.25)
-		// Turn streetlamp point lights completely off in bright daytime; ramp on smoothly from dusk to night.
-		ptGain := ptScale * 1.35
-		for i := range n {
-			pt := r.allPoints[dists[i].idx]
-			pt.Intensity *= ptGain
-			rig.Point[i] = pt
-		}
-	}
 	_ = r.lights.Update(r.dev, rig)
 
-	// Update shared 24h atmosphere & 3D sky dome uniform.
-	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled)
+	rainAmount := float32(0)
+	if rainEnabled {
+		rainAmount = 1.0
+	}
+	rainTime := float32(math.Mod(time.Since(r.startTime).Seconds(), 3600.0))
 
-	// Update The Stack's 64 grouped office/apartment/mall/garden lighting circuits when hour changes.
-	if r.uploadDone && len(r.stackLights) > 0 && (!r.stackLightsReady || math.Abs(r.lastStackLightHour-hour) > 1e-3) {
+	// Update shared 24h atmosphere & 3D sky dome uniform.
+	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled, rainAmount, rainTime)
+
+	// Update The Stack's 64 circuits + 3D slab lights when hour changes (always stays 100% lit).
+	if r.uploadDone && (len(r.stackLights) > 0 || r.stackSys != nil) && (!r.stackLightsReady || math.Abs(r.lastStackLightHour-hour) > 1e-3) {
 		sunUpFactor := max(0.0, min(1.0, float64(atmo.SunDir.Y)*3.0+0.15))
 		nightGlow := float32(atmo.NightGlow)
 		for i := range r.stackLights {
@@ -1156,16 +1328,15 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 			mat := sl.baseMat
 			if sl.matName == "Stack_Ceiling_Slab" {
-				// Keep unlit ceiling slabs dark at night so lit rooms stand out against dark floors.
-				scale := float32(0.18 + 0.82*sunUpFactor)
+				// Preserve realistic matte ceiling reflectance so active 3D room lights illuminate lit ceilings
+				// while interior sky-light occlusion keeps unlit floors naturally dark.
+				scale := float32(0.80 + 0.20*sunUpFactor)
 				mat.BaseColor = sl.baseMat.BaseColor.Scale(scale)
 				mat.Emissive = math3d.Vec3{}
 			} else if intensity <= 0.001 || nightGlow <= 0.005 {
-				// Circuit is OFF: dark unlit ceiling fixture.
 				mat.BaseColor = sl.baseMat.BaseColor.Scale(0.16)
 				mat.Emissive = math3d.Vec3{}
 			} else {
-				// Compensate for shader's `* atmo.fog_color.w` (NightGlow) so each lit circuit hits exact Web intensity.
 				emScale := float32(intensity) / nightGlow
 				if emScale > 3.5 {
 					emScale = 3.5
@@ -1174,8 +1345,20 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 			sl.draw.Write(r.dev, render3d.NewPBRDrawUniform(sl.world, mat))
 		}
+		if r.stackSys != nil {
+			r.stackSys.Update(r.dev, hour, atmo)
+		}
 		r.stackLightsReady = true
 		r.lastStackLightHour = hour
+	}
+
+	// Refresh Shotengai's sorted 3D lights when hour changes (or on camera move only if total lights exceed 1,024).
+	needCamRefresh := r.streetSys != nil && r.streetSys.TotalCount() > maxStreetGPULights && cam.Pos.Sub(r.lastStreetLightCam).LenSq() > 64.0
+	if r.uploadDone && r.streetSys != nil && (!r.streetLightsReady || math.Abs(r.lastStreetLightHour-hour) > 1e-3 || needCamRefresh) {
+		r.streetSys.Update(r.dev, atmo, cam.Pos)
+		r.streetLightsReady = true
+		r.lastStreetLightHour = hour
+		r.lastStreetLightCam = cam.Pos
 	}
 
 	// Render Cascaded Shadow Maps ONLY when camera, sun hour, or shadow toggle changed.
@@ -1277,6 +1460,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		occCulled := 0
 		occCulledTris := 0
 		var doubleList []int
+		var lanternList []int
 		var alphaList []int
 		var additiveList []int
 		for i := range r.drawables {
@@ -1284,12 +1468,15 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			if !aabbInFrustum(frustum, d.worldMin, d.worldMax) {
 				continue
 			}
-			// Distance-based LOD culling for dense foliage/flowers and tiny sub-pixel props.
-			if d.isFoliage {
+			// Distance-based LOD culling for dense street foliage/flowers and tiny sub-pixel props,
+			// while keeping The Stack's sky-garden trees and facade/interior fixtures visible from Shotengai.
+			if d.isFoliage && !d.isTower {
 				if d.center.Sub(eye).LenSq() > 140.0*140.0 {
 					continue
 				}
-			} else if d.radius < 2.8 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.008, 75.0) {
+			} else if !d.isTower && !d.isEmissive && d.radius < 2.8 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.008, 75.0) {
+				continue
+			} else if d.isTower && d.radius < 1.2 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.0016, 120.0) {
 				continue
 			}
 			if occActive && !r.occ.TestAABB(math3d.AABB{Min: d.worldMin, Max: d.worldMax}, viewProj) {
@@ -1303,6 +1490,10 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				continue
 			case blendAdditive:
 				additiveList = append(additiveList, i)
+				continue
+			}
+			if d.isLantern {
+				lanternList = append(lanternList, i)
 				continue
 			}
 			if d.doubleSide {
@@ -1320,6 +1511,19 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			pass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
 			r.lights.Bind(pass)
 			for _, idx := range doubleList {
+				d := &r.drawables[idx]
+				pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
+				pass.SetBindGroup(baseColorGroup, d.texGroup)
+				d.mesh.Draw(pass)
+				drawn++
+				mainTris += d.triCount
+			}
+		}
+		if len(lanternList) > 0 && r.lanternPipe != nil && r.lanternPipe.Valid() {
+			pass.SetPipeline(r.lanternPipe)
+			pass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+			r.lights.Bind(pass)
+			for _, idx := range lanternList {
 				d := &r.drawables[idx]
 				pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
 				pass.SetBindGroup(baseColorGroup, d.texGroup)
@@ -1360,6 +1564,10 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		r.lastOccCulled = occCulled
 		r.lastOccCulledTris = occCulledTris
 		r.lastOccMs = float64(time.Since(tOcc0).Microseconds()) / 1000.0
+	}
+
+	if rainEnabled {
+		r.skyDome.DrawRain(pass)
 	}
 
 	pass.End()

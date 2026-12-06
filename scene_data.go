@@ -95,11 +95,14 @@ type streetInstance struct {
 }
 
 type streetScene struct {
-	Config    SceneConfig
-	Images    []image.Image
-	Materials []streetMaterial
-	Meshes    []streetMesh
-	Instances []streetInstance
+	Config         SceneConfig
+	Images         []image.Image
+	Materials      []streetMaterial
+	Meshes         []streetMesh
+	Instances      []streetInstance
+	TowerMatStart  int
+	TowerMeshStart int
+	TowerInstStart int
 }
 
 func loadSceneConfig(path string) (SceneConfig, error) {
@@ -210,6 +213,10 @@ func loadStreetGLB(glbPath, towerGLBPath, jsonPath string) (*streetScene, error)
 	if err := appendGLB(out, glbPath, math3d.Mat4Identity()); err != nil {
 		return nil, fmt.Errorf("street glb: %w", err)
 	}
+
+	out.TowerMatStart = len(out.Materials)
+	out.TowerMeshStart = len(out.Meshes)
+	out.TowerInstStart = len(out.Instances)
 
 	if towerGLBPath != "" {
 		tPos := math3d.Vec3{X: cfg.Tower.Pos[0], Y: cfg.Tower.Pos[1], Z: cfg.Tower.Pos[2]}

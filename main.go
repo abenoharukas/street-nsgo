@@ -119,6 +119,7 @@ func Root(cx *core.Scope) core.Node {
 	fogSig := core.NewSignal(cx, true)
 	shadowsSig := core.NewSignal(cx, true)
 	postFXSig := core.NewSignal(cx, true)
+	rainSig := core.NewSignal(cx, false)
 	fpsSig := core.NewSignal(cx, 0.0)
 	statusSig := core.NewSignal(cx, "Loading street + The Stack GLB...")
 	statsSig := core.NewSignal(cx, "—")
@@ -401,6 +402,13 @@ func Root(cx *core.Scope) core.Node {
 							ui.Switch{Label: "Distance Fog", Size: ui.SizeSmall, Checked: fogSig.Get, OnChange: fogSig.Set},
 						},
 					},
+					core.View{
+						Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
+						Children: []core.Node{
+							core.Text{Content: "Rain / 下雨天", Style: core.Style{FontSize: 12, Color: textPrimary}},
+							ui.Switch{Label: "Rain", Size: ui.SizeSmall, Checked: rainSig.Get, OnChange: rainSig.Set},
+						},
+					},
 				},
 			},
 			core.View{
@@ -465,7 +473,8 @@ func Root(cx *core.Scope) core.Node {
 				if !done {
 					statusSig.Set(fmt.Sprintf("Uploading GPU assets: %.0f%%", prog*100))
 				} else {
-					statusSig.Set(fmt.Sprintf("Ready · %d drawables", len(renderer.drawables)))
+					statusSig.Set(fmt.Sprintf("Ready · %d drawables · Stack %d + Street %d 3D lights",
+						len(renderer.drawables), renderer.stackSys.ActiveCount(), renderer.streetSys.ActiveCount()))
 				}
 			}
 
@@ -515,7 +524,7 @@ func Root(cx *core.Scope) core.Node {
 				h = 1
 			}
 			c := cam.camera(float32(w) / float32(h))
-			renderer.Draw(f, c, hourSig.Get(), float32(exposureSig.Get()), fogSig.Get(), shadowsSig.Get(), postFXSig.Get())
+			renderer.Draw(f, c, hourSig.Get(), float32(exposureSig.Get()), fogSig.Get(), shadowsSig.Get(), postFXSig.Get(), rainSig.Get())
 
 			frameTick++
 			if frameTick%15 == 0 {

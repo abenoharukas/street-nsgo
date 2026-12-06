@@ -1,10 +1,16 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/nsgo-dev/game/pkg/math3d"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/gpu"
 )
 
 // Localized Chinese labels for DefaultAtmospherePresets().
@@ -136,4 +142,2069 @@ func stackLampIntensity(matName string, hour, sunUpFactor float64) (float64, boo
 		return 0.32 * sunUpFactor, true
 	}
 	return 0, false
+}
+
+const (
+	stackYSliceCount     = 64
+	maxStackSliceIndices = 2048 // packed into 512 vec4<u32>
+	maxStackPerSlice     = 32   // 64 * 32 = 2048 max index slots
+	maxStackGPULights    = 512
+
+	// StackLightUniformSize is the exact 16-byte-aligned size of StackLightUniform in WGSL (43,056 bytes < 64 KB).
+	StackLightUniformSize = 48 + stackYSliceCount*16 + stackYSliceCount*16 + (maxStackSliceIndices/4)*16 + maxStackGPULights*64
+
+	stackOffSliceEnv  = 48
+	stackOffSliceMeta = stackOffSliceEnv + stackYSliceCount*16
+	stackOffLightIdx  = stackOffSliceMeta + stackYSliceCount*16
+	stackOffLights    = stackOffLightIdx + (maxStackSliceIndices/4)*16
+)
+
+const (
+	stackKindOffice    uint8 = 0
+	stackKindApartment uint8 = 1
+	stackKindMall      uint8 = 2
+	stackKindGarden    uint8 = 3
+)
+
+type stackLightCluster struct {
+	matName    string
+	kind       uint8
+	color      math3d.Vec3
+	center     math3d.Vec3
+	emitMinX   float32
+	emitMaxX   float32
+	emitMinZ   float32
+	emitMaxZ   float32
+	emitY      float32
+	yFloor     float32
+	yCeil      float32
+	ySoft      float32
+	roomPadXZ  float32
+	areaWeight float32
+}
+
+// stackLightSystem manages slab-bounded 3D rectangular area lights extracted from The Stack's
+// office, apartment, mall atrium, and sky-garden lighting circuits, plus per-floor envelopes.
+type stackLightSystem struct {
+	buf         *gpu.Buffer
+	built       bool
+	boundsMin   math3d.Vec3
+	boundsMax   math3d.Vec3
+	sliceBaseY  float32
+	invSliceH   float32
+	sliceEnv    [stackYSliceCount][4]float32
+	sliceHasEnv [stackYSliceCount]bool
+	clusters    []stackLightCluster
+	activeCount int
+	scratch     [StackLightUniformSize]byte
+}
+
+func NewStackLightSystem(cx *core.Scope, dev *gpu.Device) (*stackLightSystem, error) {
+	if dev == nil {
+		return nil, gpu.Error{Code: gpu.ErrDeviceLost, Message: "stack_lights: nil device"}
+	}
+	buf, err := dev.CreateBuffer(cx, gpu.BufferDesc{
+		Label:    "street.stack_lights.uniform",
+		Usage:    gpu.UsageUniform,
+		Size:     StackLightUniformSize,
+		Retained: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create stack light uniform buffer: %w", err)
+	}
+	sys := &stackLightSystem{buf: buf}
+	dev.WriteBuffer(buf, 0, sys.scratch[:])
+	return sys, nil
+}
+
+func (s *stackLightSystem) Buffer() *gpu.Buffer {
+	if s == nil {
+		return nil
+	}
+	return s.buf
+}
+
+func (s *stackLightSystem) ClusterCount() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.clusters)
+}
+
+func (s *stackLightSystem) ActiveCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.activeCount
+}
+
+func stackCircuitColor(matName string, fallback math3d.Vec3) (math3d.Vec3, uint8) {
+	if strings.HasPrefix(matName, "Stack_Light_Daylight_G") {
+		g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Daylight_G"))
+		if !ok {
+			g = 0
+		}
+		t := float32((g*11+5)%16) / 15.0
+		return math3d.Vec3{
+			X: 0.94 - 0.12*t,
+			Y: 0.95 - 0.02*t,
+			Z: 1.00,
+		}, stackKindOffice
+	}
+	if strings.HasPrefix(matName, "Stack_Light_Warm_G") {
+		g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Warm_G"))
+		if !ok {
+			g = 0
+		}
+		t := float32((g*13+7)%16) / 15.0
+		return math3d.Vec3{
+			X: 1.00,
+			Y: 0.63 + 0.12*t,
+			Z: 0.30 + 0.14*t,
+		}, stackKindApartment
+	}
+	if strings.HasPrefix(matName, "Stack_Mall_Glow") {
+		return math3d.Vec3{X: 1.00, Y: 0.74, Z: 0.42}, stackKindMall
+	}
+	if strings.HasPrefix(matName, "Stack_Light_Warm") {
+		return math3d.Vec3{X: 1.00, Y: 0.68, Z: 0.34}, stackKindGarden
+	}
+	maxC := max(fallback.X, max(fallback.Y, fallback.Z))
+	if maxC > 1e-4 {
+		return fallback.Scale(1.0 / maxC), stackKindMall
+	}
+	return math3d.Vec3{X: 1.00, Y: 0.78, Z: 0.50}, stackKindMall
+}
+
+func (s *stackLightSystem) BuildFromScene(sc *streetScene) {
+	if s == nil || sc == nil || sc.TowerInstStart >= len(sc.Instances) {
+		return
+	}
+	towerInsts := sc.Instances[sc.TowerInstStart:]
+	if len(towerInsts) == 0 {
+		return
+	}
+
+	elevMin := math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32}
+	elevMax := math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32}
+	hasElev := false
+	minGroundY := float32(math.MaxFloat32)
+
+	for _, inst := range towerInsts {
+		if inst.WorldMin.Y < minGroundY {
+			minGroundY = inst.WorldMin.Y
+		}
+		if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+			continue
+		}
+		sm := sc.Meshes[inst.MeshID]
+		for _, p := range sm.Primitives {
+			if p.MaterialID >= 0 && p.MaterialID < len(sc.Materials) {
+				nl := strings.ToLower(sc.Materials[p.MaterialID].Name)
+				if strings.Contains(nl, "halo") || strings.Contains(nl, "ground") || strings.Contains(nl, "plaza") {
+					continue
+				}
+			}
+			wmin, wmax := transformAABB(inst.World, p.LocalMin, p.LocalMax)
+			if wmax.Y <= 3.0 {
+				continue
+			}
+			hasElev = true
+			if wmin.X < elevMin.X {
+				elevMin.X = wmin.X
+			}
+			if wmin.Y < elevMin.Y {
+				elevMin.Y = wmin.Y
+			}
+			if wmin.Z < elevMin.Z {
+				elevMin.Z = wmin.Z
+			}
+			if wmax.X > elevMax.X {
+				elevMax.X = wmax.X
+			}
+			if wmax.Y > elevMax.Y {
+				elevMax.Y = wmax.Y
+			}
+			if wmax.Z > elevMax.Z {
+				elevMax.Z = wmax.Z
+			}
+		}
+	}
+	if !hasElev {
+		return
+	}
+	if minGroundY == math.MaxFloat32 || minGroundY > elevMin.Y {
+		minGroundY = 0.0
+	}
+
+	coreMinX := elevMin.X - 6.0
+	coreMaxX := elevMax.X + 6.0
+	coreMinZ := elevMin.Z - 6.0
+	coreMaxZ := elevMax.Z + 6.0
+
+	s.sliceBaseY = minGroundY - 0.5
+	totalHeight := (elevMax.Y + 2.0) - s.sliceBaseY
+	if totalHeight < 16.0 {
+		totalHeight = 16.0
+	}
+	s.invSliceH = float32(stackYSliceCount) / totalHeight
+
+	for i := range stackYSliceCount {
+		s.sliceEnv[i] = [4]float32{math.MaxFloat32, -math.MaxFloat32, math.MaxFloat32, -math.MaxFloat32}
+		s.sliceHasEnv[i] = false
+	}
+
+	const slabBinH = 0.25
+	slabAreaBins := make(map[int]float64, 512)
+
+	type rawEmitTri struct {
+		cx, cy, cz float32
+		minP, maxP math3d.Vec3
+		area       float32
+	}
+	type emitBucket struct {
+		matName string
+		baseCol math3d.Vec3
+		tris    []rawEmitTri
+	}
+	emitByMat := make(map[int]*emitBucket, 72)
+
+	for _, inst := range towerInsts {
+		if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+			continue
+		}
+		sm := sc.Meshes[inst.MeshID]
+		for _, p := range sm.Primitives {
+			var mat streetMaterial
+			if p.MaterialID >= 0 && p.MaterialID < len(sc.Materials) {
+				mat = sc.Materials[p.MaterialID]
+			}
+			matName := mat.Name
+			nl := strings.ToLower(matName)
+
+			isLightGeom := (isStackGroupedLight(matName) && matName != "Stack_Ceiling_Slab") ||
+				(!strings.Contains(nl, "window") && !strings.Contains(nl, "glass") &&
+					(mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0))
+
+			isFoliageOrProp := strings.Contains(nl, "foliage") || strings.Contains(nl, "leaf") ||
+				strings.Contains(nl, "tree") || strings.Contains(nl, "shrub") ||
+				strings.Contains(nl, "hedge") || strings.Contains(nl, "flower")
+
+			pos := p.Mesh.Positions
+			idx := p.Mesh.Indices
+			if len(pos) < 3 {
+				continue
+			}
+			triCount := len(idx) / 3
+			if len(idx) == 0 {
+				triCount = len(pos) / 3
+			}
+
+			var eb *emitBucket
+			if isLightGeom {
+				eb = emitByMat[p.MaterialID]
+				if eb == nil {
+					eb = &emitBucket{
+						matName: matName,
+						baseCol: mat.PBR.Emissive,
+					}
+					if eb.baseCol.LenSq() < 1e-5 {
+						eb.baseCol = mat.PBR.BaseColor
+					}
+					emitByMat[p.MaterialID] = eb
+				}
+			}
+
+			for t := range triCount {
+				var i0, i1, i2 uint32
+				if len(idx) > 0 {
+					i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+				} else {
+					i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+				}
+				if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+					continue
+				}
+				wp0 := inst.World.TransformPoint(pos[i0])
+				wp1 := inst.World.TransformPoint(pos[i1])
+				wp2 := inst.World.TransformPoint(pos[i2])
+
+				tmin := math3d.Vec3{
+					X: min(wp0.X, min(wp1.X, wp2.X)),
+					Y: min(wp0.Y, min(wp1.Y, wp2.Y)),
+					Z: min(wp0.Z, min(wp1.Z, wp2.Z)),
+				}
+				tmax := math3d.Vec3{
+					X: max(wp0.X, max(wp1.X, wp2.X)),
+					Y: max(wp0.Y, max(wp1.Y, wp2.Y)),
+					Z: max(wp0.Z, max(wp1.Z, wp2.Z)),
+				}
+
+				cross := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+				area2 := cross.Len()
+
+				if eb != nil {
+					if area2 > 1e-5 {
+						eb.tris = append(eb.tris, rawEmitTri{
+							cx:   (wp0.X + wp1.X + wp2.X) * (1.0 / 3.0),
+							cy:   (wp0.Y + wp1.Y + wp2.Y) * (1.0 / 3.0),
+							cz:   (wp0.Z + wp1.Z + wp2.Z) * (1.0 / 3.0),
+							minP: tmin,
+							maxP: tmax,
+							area: area2 * 0.5,
+						})
+					}
+					continue
+				}
+
+				if isFoliageOrProp || area2 < 0.25 {
+					continue
+				}
+				if tmax.Y <= 2.6 && (tmin.X < coreMinX || tmax.X > coreMaxX || tmin.Z < coreMinZ || tmax.Z > coreMaxZ) {
+					continue
+				}
+				cxMin := max(tmin.X, coreMinX)
+				cxMax := min(tmax.X, coreMaxX)
+				czMin := max(tmin.Z, coreMinZ)
+				czMax := min(tmax.Z, coreMaxZ)
+				if cxMax > cxMin && czMax > czMin {
+					s0 := int(math.Floor(float64((tmin.Y - s.sliceBaseY) * s.invSliceH)))
+					s1 := int(math.Floor(float64((tmax.Y - s.sliceBaseY) * s.invSliceH)))
+					if s0 < 0 {
+						s0 = 0
+					}
+					if s1 >= stackYSliceCount {
+						s1 = stackYSliceCount - 1
+					}
+					for si := s0; si <= s1; si++ {
+						env := &s.sliceEnv[si]
+						if cxMin < env[0] {
+							env[0] = cxMin
+						}
+						if cxMax > env[1] {
+							env[1] = cxMax
+						}
+						if czMin < env[2] {
+							env[2] = czMin
+						}
+						if czMax > env[3] {
+							env[3] = czMax
+						}
+						s.sliceHasEnv[si] = true
+					}
+				}
+
+				if tmax.Y > 1.2 && area2 >= 2.0 && math.Abs(float64(cross.Y)) > 0.90*float64(area2) {
+					cy := float64(wp0.Y+wp1.Y+wp2.Y) / 3.0
+					yb := int(math.Round(cy / slabBinH))
+					slabAreaBins[yb] += float64(area2) * 0.5
+				}
+			}
+		}
+	}
+
+	type slabCand struct {
+		y    float32
+		area float64
+	}
+	var rawSlabs []slabCand
+	for yb, area := range slabAreaBins {
+		if area >= 24.0 {
+			rawSlabs = append(rawSlabs, slabCand{y: float32(float64(yb) * slabBinH), area: area})
+		}
+	}
+	sort.Slice(rawSlabs, func(i, j int) bool { return rawSlabs[i].y < rawSlabs[j].y })
+	var slabYs []float32
+	for _, scd := range rawSlabs {
+		if len(slabYs) == 0 || scd.y-slabYs[len(slabYs)-1] > 0.65 {
+			slabYs = append(slabYs, scd.y)
+		} else if scd.area > 80.0 {
+			slabYs[len(slabYs)-1] = (slabYs[len(slabYs)-1] + scd.y) * 0.5
+		}
+	}
+
+	if !s.sliceHasEnv[0] && s.sliceHasEnv[1] {
+		s.sliceEnv[0] = s.sliceEnv[1]
+		s.sliceHasEnv[0] = true
+	}
+
+	matIDs := make([]int, 0, len(emitByMat))
+	for mid := range emitByMat {
+		matIDs = append(matIDs, mid)
+	}
+	sort.Ints(matIDs)
+
+	buildClusters := func(cellScale float32) []stackLightCluster {
+		var out []stackLightCluster
+		for _, mid := range matIDs {
+			eb := emitByMat[mid]
+			if len(eb.tris) == 0 {
+				continue
+			}
+			col, kind := stackCircuitColor(eb.matName, eb.baseCol)
+
+			yGap := float32(1.35)
+			baseCellXZ := float32(10.5)
+			switch kind {
+			case stackKindApartment:
+				baseCellXZ = 9.5
+			case stackKindMall:
+				yGap = 2.2
+				baseCellXZ = 13.0
+			case stackKindGarden:
+				yGap = 2.4
+				baseCellXZ = 12.5
+			}
+			cellXZ := baseCellXZ * cellScale
+			invCell := 1.0 / float64(cellXZ)
+
+			tris := make([]rawEmitTri, len(eb.tris))
+			copy(tris, eb.tris)
+			sort.Slice(tris, func(i, j int) bool { return tris[i].cy < tris[j].cy })
+
+			storyStart := 0
+			for storyStart < len(tris) {
+				storyEnd := storyStart + 1
+				for storyEnd < len(tris) && tris[storyEnd].cy-tris[storyEnd-1].cy <= yGap {
+					storyEnd++
+				}
+				storyTris := tris[storyStart:storyEnd]
+				storyStart = storyEnd
+
+				type xzKey struct{ gx, gz int32 }
+				type cellAcc struct {
+					minP math3d.Vec3
+					maxP math3d.Vec3
+					area float32
+					sumX float64
+					sumY float64
+					sumZ float64
+					wSum float64
+				}
+				cells := make(map[xzKey]*cellAcc, 8)
+				var keys []xzKey
+				for _, tr := range storyTris {
+					k := xzKey{
+						gx: int32(math.Floor(float64(tr.cx) * invCell)),
+						gz: int32(math.Floor(float64(tr.cz) * invCell)),
+					}
+					ca := cells[k]
+					if ca == nil {
+						ca = &cellAcc{minP: tr.minP, maxP: tr.maxP}
+						cells[k] = ca
+						keys = append(keys, k)
+					} else {
+						if tr.minP.X < ca.minP.X {
+							ca.minP.X = tr.minP.X
+						}
+						if tr.minP.Y < ca.minP.Y {
+							ca.minP.Y = tr.minP.Y
+						}
+						if tr.minP.Z < ca.minP.Z {
+							ca.minP.Z = tr.minP.Z
+						}
+						if tr.maxP.X > ca.maxP.X {
+							ca.maxP.X = tr.maxP.X
+						}
+						if tr.maxP.Y > ca.maxP.Y {
+							ca.maxP.Y = tr.maxP.Y
+						}
+						if tr.maxP.Z > ca.maxP.Z {
+							ca.maxP.Z = tr.maxP.Z
+						}
+					}
+					w := float64(max(tr.area, 0.01))
+					ca.area += tr.area
+					ca.sumX += float64(tr.cx) * w
+					ca.sumY += float64(tr.cy) * w
+					ca.sumZ += float64(tr.cz) * w
+					ca.wSum += w
+				}
+
+				sort.Slice(keys, func(i, j int) bool {
+					if keys[i].gx != keys[j].gx {
+						return keys[i].gx < keys[j].gx
+					}
+					return keys[i].gz < keys[j].gz
+				})
+
+				for _, k := range keys {
+					ca := cells[k]
+					if ca.wSum <= 0 {
+						continue
+					}
+					cx := float32(ca.sumX / ca.wSum)
+					cy := float32(ca.sumY / ca.wSum)
+					cz := float32(ca.sumZ / ca.wSum)
+
+					var yFloor, yCeil, ySoft, roomPad float32
+					switch kind {
+					case stackKindOffice, stackKindApartment:
+						defDrop := float32(3.95)
+						roomPad = 7.6
+						if kind == stackKindApartment {
+							defDrop = 3.45
+							roomPad = 6.4
+						}
+						yTop := ca.maxP.Y
+						yCeil = yTop + 0.18
+						yFloor = yTop - defDrop
+						bestSlab := float32(-1e9)
+						for _, sy := range slabYs {
+							if sy >= yTop-5.4 && sy <= yTop-2.2 && sy > bestSlab {
+								bestSlab = sy
+							}
+						}
+						if bestSlab > -1e8 {
+							yFloor = bestSlab - 0.06
+						}
+						ySoft = 0.14
+					case stackKindMall:
+						yFloor = max(minGroundY-0.25, ca.minP.Y-5.4)
+						yCeil = ca.maxP.Y + 2.4
+						ySoft = 0.55
+						roomPad = 11.0
+					case stackKindGarden:
+						yFloor = ca.minP.Y - 3.4
+						yCeil = ca.maxP.Y + 8.6
+						ySoft = 1.25
+						roomPad = 13.5
+					}
+
+					areaWeight := float32(0.78 + 0.24*math.Min(math.Sqrt(float64(max(ca.area, 0.25))), 3.2))
+
+					out = append(out, stackLightCluster{
+						matName:    eb.matName,
+						kind:       kind,
+						color:      col,
+						center:     math3d.Vec3{X: cx, Y: cy, Z: cz},
+						emitMinX:   ca.minP.X,
+						emitMaxX:   ca.maxP.X,
+						emitMinZ:   ca.minP.Z,
+						emitMaxZ:   ca.maxP.Z,
+						emitY:      cy,
+						yFloor:     yFloor,
+						yCeil:      yCeil,
+						ySoft:      ySoft,
+						roomPadXZ:  roomPad,
+						areaWeight: areaWeight,
+					})
+				}
+			}
+		}
+		return out
+	}
+
+	cellScale := float32(1.0)
+	clusters := buildClusters(cellScale)
+	for len(clusters) > maxStackGPULights && cellScale < 4.0 {
+		cellScale *= 1.32
+		clusters = buildClusters(cellScale)
+	}
+	s.clusters = clusters
+
+	const spillMargin = 16.0
+	s.boundsMin = math3d.Vec3{
+		X: coreMinX - spillMargin,
+		Y: minGroundY - 3.0,
+		Z: coreMinZ - spillMargin,
+	}
+	s.boundsMax = math3d.Vec3{
+		X: coreMaxX + spillMargin,
+		Y: elevMax.Y + 10.0,
+		Z: coreMaxZ + spillMargin,
+	}
+	s.built = true
+}
+
+func (s *stackLightSystem) Update(dev *gpu.Device, hour float64, atmo AtmosphereState) {
+	if s == nil || dev == nil || s.buf == nil || !s.buf.Valid() || !s.built {
+		return
+	}
+
+	sunUpFactor := max(0.0, min(1.0, float64(atmo.SunDir.Y)*3.0+0.15))
+	nightFactor := clamp01(atmo.NightGlow / 1.25)
+
+	type activeCand struct {
+		cl       *stackLightCluster
+		radiance float32
+	}
+	active := make([]activeCand, 0, len(s.clusters))
+
+	if atmo.NightGlow > 0.005 {
+		for i := range s.clusters {
+			cl := &s.clusters[i]
+			var rawInt float64
+			if val, ok := stackLampIntensity(cl.matName, hour, sunUpFactor); ok {
+				rawInt = val
+			} else {
+				rawInt = float64(atmo.NightGlow) * 1.8
+			}
+			if rawInt <= 0.004 {
+				continue
+			}
+			zoneGain := float32(0.76)
+			switch cl.kind {
+			case stackKindApartment:
+				zoneGain = 0.84
+			case stackKindMall:
+				zoneGain = 1.05
+			case stackKindGarden:
+				zoneGain = 1.15
+			}
+			rad := float32(rawInt) * zoneGain * cl.areaWeight
+			active = append(active, activeCand{cl: cl, radiance: rad})
+		}
+	}
+
+	if len(active) > maxStackGPULights {
+		sort.Slice(active, func(i, j int) bool { return active[i].radiance > active[j].radiance })
+		active = active[:maxStackGPULights]
+	}
+	s.activeCount = len(active)
+
+	clear(s.scratch[:])
+
+	putF32 := func(off int, v float32) {
+		binary.LittleEndian.PutUint32(s.scratch[off:off+4], math.Float32bits(v))
+	}
+	putU32 := func(off int, v uint32) {
+		binary.LittleEndian.PutUint32(s.scratch[off:off+4], v)
+	}
+
+	putF32(0, s.boundsMin.X)
+	putF32(4, s.boundsMin.Y)
+	putF32(8, s.boundsMin.Z)
+	putF32(12, s.sliceBaseY)
+
+	putF32(16, s.boundsMax.X)
+	putF32(20, s.boundsMax.Y)
+	putF32(24, s.boundsMax.Z)
+	putF32(28, s.invSliceH)
+
+	putF32(32, nightFactor)
+	putF32(36, float32(len(active)))
+	putF32(40, float32(sunUpFactor))
+	putF32(44, 1.0)
+
+	for si := range stackYSliceCount {
+		off := stackOffSliceEnv + si*16
+		env := s.sliceEnv[si]
+		putF32(off+0, env[0])
+		putF32(off+4, env[1])
+		putF32(off+8, env[2])
+		putF32(off+12, env[3])
+	}
+
+	for li, ac := range active {
+		cl := ac.cl
+		off := stackOffLights + li*64
+		halfSpan := float32(0.5) * float32(math.Hypot(float64(cl.emitMaxX-cl.emitMinX), float64(cl.emitMaxZ-cl.emitMinZ)))
+		putF32(off+0, cl.center.X)
+		putF32(off+4, cl.emitY)
+		putF32(off+8, cl.center.Z)
+		putF32(off+12, halfSpan+cl.roomPadXZ)
+
+		col := cl.color.Scale(ac.radiance)
+		putF32(off+16, col.X)
+		putF32(off+20, col.Y)
+		putF32(off+24, col.Z)
+		putF32(off+28, float32(cl.kind))
+
+		putF32(off+32, cl.emitMinX)
+		putF32(off+36, cl.yFloor)
+		putF32(off+40, cl.emitMinZ)
+		putF32(off+44, cl.roomPadXZ)
+
+		putF32(off+48, cl.emitMaxX)
+		putF32(off+52, cl.yCeil)
+		putF32(off+56, cl.emitMaxZ)
+		putF32(off+60, cl.ySoft)
+	}
+
+	sliceH := float32(1.0) / s.invSliceH
+	idxCursor := uint32(0)
+	type scoredLight struct {
+		idx   uint32
+		power float32
+	}
+	var sliceList []scoredLight
+
+	for si := range stackYSliceCount {
+		y0 := s.sliceBaseY + float32(si)*sliceH
+		y1 := y0 + sliceH
+		sliceList = sliceList[:0]
+
+		for li, ac := range active {
+			cl := ac.cl
+			if cl.yCeil+cl.ySoft < y0 || cl.yFloor-cl.ySoft > y1 {
+				continue
+			}
+			spanArea := (cl.emitMaxX - cl.emitMinX + 2.0) * (cl.emitMaxZ - cl.emitMinZ + 2.0)
+			sliceList = append(sliceList, scoredLight{
+				idx:   uint32(li),
+				power: ac.radiance * spanArea,
+			})
+		}
+		if len(sliceList) > maxStackPerSlice {
+			sort.Slice(sliceList, func(i, j int) bool { return sliceList[i].power > sliceList[j].power })
+			sliceList = sliceList[:maxStackPerSlice]
+		}
+		remain := maxStackSliceIndices - int(idxCursor)
+		if len(sliceList) > remain {
+			sliceList = sliceList[:max(0, remain)]
+		}
+
+		start := idxCursor
+		count := uint32(len(sliceList))
+		for _, sl := range sliceList {
+			putU32(stackOffLightIdx+int(idxCursor)*4, sl.idx)
+			idxCursor++
+		}
+
+		metaOff := stackOffSliceMeta + si*16
+		hasEnv := uint32(0)
+		if s.sliceHasEnv[si] {
+			hasEnv = 1
+		}
+		putU32(metaOff+0, start)
+		putU32(metaOff+4, count)
+		putU32(metaOff+8, hasEnv)
+		putU32(metaOff+12, 0)
+	}
+
+	dev.WriteBuffer(s.buf, 0, s.scratch[:])
+}
+
+const stackLightStructsWGSL = `
+struct StackGPUAreaLight {
+	pos_rad: vec4<f32>,    // xyz = emitter center, w = max horizontal reach
+	color_kind: vec4<f32>, // rgb = linear radiance, w = zone kind (0=office, 1=apt, 2=mall, 3=garden)
+	box_min: vec4<f32>,    // x = emitMinX, y = yFloor, z = emitMinZ, w = roomPadXZ
+	box_max: vec4<f32>,    // x = emitMaxX, y = yCeil,  z = emitMaxZ, w = ySoft
+}
+
+struct StackLightUniform {
+	bounds_min: vec4<f32>, // xyz = Stack lighting AABB min, w = sliceBaseY
+	bounds_max: vec4<f32>, // xyz = Stack lighting AABB max, w = invSliceH
+	params: vec4<f32>,     // x = nightFactor, y = activeCount, z = sunUpFactor, w = enabled
+	slice_env: array<vec4<f32>, 64>,
+	slice_meta: array<vec4<u32>, 64>,
+	light_idx: array<vec4<u32>, 512>,
+	lights: array<StackGPUAreaLight, 512>,
+}
+`
+
+const stackLightFunctionsWGSL = `
+fn stack_uvec4_lane(v: vec4<u32>, lane: u32) -> u32 {
+	let a = select(v.x, v.y, lane == 1u);
+	let b = select(v.z, v.w, lane == 3u);
+	return select(a, b, lane >= 2u);
+}
+
+fn stack_in_bounds(p: vec3<f32>) -> bool {
+	return stack_lights.params.w > 0.5 &&
+		p.x >= stack_lights.bounds_min.x && p.x <= stack_lights.bounds_max.x &&
+		p.y >= stack_lights.bounds_min.y && p.y <= stack_lights.bounds_max.y &&
+		p.z >= stack_lights.bounds_min.z && p.z <= stack_lights.bounds_max.z;
+}
+
+fn eval_stack_interior_occlusion(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
+	if (!stack_in_bounds(world_pos)) {
+		return 1.0;
+	}
+	if (world_pos.y <= stack_lights.bounds_min.w + 1.1) {
+		return 1.0;
+	}
+	let rel_y = clamp((world_pos.y - stack_lights.bounds_min.w) * stack_lights.bounds_max.w, 0.0, 63.0);
+	let s = u32(rel_y);
+	let meta = stack_lights.slice_meta[s];
+	if (meta.z == 0u) {
+		return 1.0;
+	}
+	let env = stack_lights.slice_env[s];
+	let dx = min(world_pos.x - env.x, env.y - world_pos.x);
+	let dz = min(world_pos.z - env.z, env.w - world_pos.z);
+	var depth_in = min(dx, dz);
+
+	let s_up = select(s + 1u, 63u, s >= 63u);
+	let meta_up = stack_lights.slice_meta[s_up];
+	if (world_normal.y > 0.65) {
+		if (meta_up.z == 0u) {
+			return 1.0;
+		}
+		let env_up = stack_lights.slice_env[s_up];
+		let dx_u = min(world_pos.x - env_up.x, env_up.y - world_pos.x);
+		let dz_u = min(world_pos.z - env_up.z, env_up.w - world_pos.z);
+		depth_in = min(depth_in, min(dx_u, dz_u));
+	}
+
+	if (depth_in <= 0.42) {
+		return 1.0;
+	}
+	let inside_t = smoothstep(0.42, 4.2, depth_in);
+	let night_f = stack_lights.params.x;
+	let min_occ = mix(0.32, 0.10, night_f);
+	return mix(1.0, min_occ, inside_t);
+}
+
+fn eval_stack_lights(
+	world_pos: vec3<f32>,
+	world_normal: vec3<f32>,
+	view_dir: vec3<f32>,
+	base_color: vec3<f32>,
+	metallic: f32,
+	roughness: f32,
+) -> vec3<f32> {
+	if (!stack_in_bounds(world_pos) || stack_lights.params.y < 0.5) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+
+	let rel_y = clamp((world_pos.y - stack_lights.bounds_min.w) * stack_lights.bounds_max.w, 0.0, 63.0);
+	let s = u32(rel_y);
+	let meta = stack_lights.slice_meta[s];
+	let idx_start = meta.x;
+	let idx_end = meta.x + meta.y;
+	if (idx_end <= idx_start) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+
+	let n = normalize(world_normal);
+	let m = clamp(metallic, 0.0, 1.0);
+	let r = clamp(roughness, 0.14, 1.0);
+	let alpha = r * r;
+	let a2 = max(alpha * alpha, 0.004);
+	let kd_color = base_color * (1.0 - m);
+	let f0 = mix(vec3<f32>(0.045, 0.045, 0.045), base_color, m);
+	let ndotv = max(dot(n, view_dir), 0.001);
+	let one_m_v = clamp(1.0 - ndotv, 0.0, 1.0);
+	let pow5 = one_m_v * one_m_v * one_m_v * one_m_v * one_m_v;
+	let f_schlick = f0 + (vec3<f32>(1.0, 1.0, 1.0) - f0) * (pow5 * (1.0 - r * 0.45));
+	let refl_dir = reflect(-view_dir, n);
+
+	var acc = vec3<f32>(0.0, 0.0, 0.0);
+	var k: u32 = idx_start;
+
+	for (var step: u32 = 0u; step < 32u; step = step + 1u) {
+		if (k >= idx_end) {
+			break;
+		}
+		let word_i = k / 4u;
+		let lane_i = k - word_i * 4u;
+		let light_i = stack_uvec4_lane(stack_lights.light_idx[word_i], lane_i);
+		let Lgt = stack_lights.lights[light_i];
+
+		let y_floor = Lgt.box_min.y;
+		let y_ceil = Lgt.box_max.y;
+		let y_soft = Lgt.box_max.w;
+
+		if (world_pos.y >= y_floor - y_soft && world_pos.y <= y_ceil + y_soft) {
+			let qx = clamp(world_pos.x, Lgt.box_min.x, Lgt.box_max.x);
+			let qz = clamp(world_pos.z, Lgt.box_min.z, Lgt.box_max.z);
+			let dx = world_pos.x - qx;
+			let dz = world_pos.z - qz;
+			let horiz_d2 = dx * dx + dz * dz;
+			let pad = Lgt.box_min.w;
+
+			if (horiz_d2 < pad * pad) {
+				let mask_bot = smoothstep(y_floor - y_soft, y_floor + y_soft * 0.65, world_pos.y);
+				let mask_top = 1.0 - smoothstep(y_ceil - y_soft * 0.45, y_ceil + y_soft, world_pos.y);
+				let slab_mask = mask_bot * mask_top;
+
+				let horiz_d = sqrt(horiz_d2);
+				let t_rad = clamp(horiz_d / max(pad, 0.25), 0.0, 1.0);
+				let one_m = 1.0 - t_rad * t_rad;
+				let horiz_win = one_m * one_m;
+
+				let q_pos = vec3<f32>(qx, Lgt.pos_rad.y, qz);
+				let to_l = q_pos - world_pos;
+				let d3_sq = dot(to_l, to_l);
+				let inv_d3 = 1.0 / sqrt(max(d3_sq, 0.36));
+				let l_dir = to_l * inv_d3;
+				let phys_atten = 1.0 / (1.0 + 0.10 * d3_sq);
+				let atten = slab_mask * horiz_win * phys_atten;
+
+				let kind = Lgt.color_kind.w;
+				let wrap_w = select(0.38, 0.54, kind >= 2.5);
+				let ndotl_wrap = clamp((dot(n, l_dir) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0);
+				let direct_diff = kd_color * (ndotl_wrap * 0.74);
+
+				let ceil_up = max(-n.y, 0.0);
+				let wall_side = 1.0 - abs(n.y);
+				let cavity_w = select(ceil_up * 0.64 + wall_side * 0.25, ceil_up * 0.44 + wall_side * 0.32, kind >= 1.5);
+				let cavity_bounce = kd_color * (cavity_w * horiz_win);
+
+				let t_ray = clamp(dot(Lgt.pos_rad.xyz - world_pos, refl_dir), 0.0, 18.0);
+				let hit = world_pos + refl_dir * t_ray;
+				let spec_q = vec3<f32>(
+					clamp(hit.x, Lgt.box_min.x, Lgt.box_max.x),
+					clamp(hit.y, Lgt.pos_rad.y - 0.35, Lgt.pos_rad.y + 0.35),
+					clamp(hit.z, Lgt.box_min.z, Lgt.box_max.z),
+				);
+				let spec_l = normalize(spec_q - world_pos + vec3<f32>(0.0, 0.0001, 0.0));
+				let h_vec = normalize(view_dir + spec_l);
+				let ndoth = max(dot(n, h_vec), 0.0);
+				let ndotsl = clamp((dot(n, spec_l) + 0.30) / 1.30, 0.0, 1.0);
+				let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+				let d_ggx = a2 / max(3.14159265 * denom * denom, 0.025);
+				let spec_term = f_schlick * (d_ggx * 0.18 * ndotsl);
+
+				acc = acc + Lgt.color_kind.rgb * ((direct_diff + cavity_bounce + spec_term) * atten);
+			}
+		}
+		k = k + 1u;
+	}
+	return acc;
+}
+
+fn eval_stack_glass_scatter(world_pos: vec3<f32>, world_normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+	if (!stack_in_bounds(world_pos) || stack_lights.params.y < 0.5) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+	let rel_y = clamp((world_pos.y - stack_lights.bounds_min.w) * stack_lights.bounds_max.w, 0.0, 63.0);
+	let s = u32(rel_y);
+	let meta = stack_lights.slice_meta[s];
+	let idx_start = meta.x;
+	let idx_end = meta.x + meta.y;
+	if (idx_end <= idx_start) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+	let n = normalize(world_normal);
+	let rim = 0.35 + 0.65 * pow(clamp(1.0 - abs(dot(n, view_dir)), 0.0, 1.0), 2.0);
+	var glow = vec3<f32>(0.0, 0.0, 0.0);
+	var k: u32 = idx_start;
+
+	for (var step: u32 = 0u; step < 32u; step = step + 1u) {
+		if (k >= idx_end) {
+			break;
+		}
+		let word_i = k / 4u;
+		let lane_i = k - word_i * 4u;
+		let light_i = stack_uvec4_lane(stack_lights.light_idx[word_i], lane_i);
+		let Lgt = stack_lights.lights[light_i];
+		let y_floor = Lgt.box_min.y;
+		let y_ceil = Lgt.box_max.y;
+		let y_soft = Lgt.box_max.w;
+
+		if (world_pos.y >= y_floor - y_soft && world_pos.y <= y_ceil + y_soft) {
+			let qx = clamp(world_pos.x, Lgt.box_min.x, Lgt.box_max.x);
+			let qz = clamp(world_pos.z, Lgt.box_min.z, Lgt.box_max.z);
+			let dx = world_pos.x - qx;
+			let dz = world_pos.z - qz;
+			let horiz_d2 = dx * dx + dz * dz;
+			let pad = Lgt.box_min.w;
+			if (horiz_d2 < pad * pad) {
+				let mask_bot = smoothstep(y_floor - y_soft, y_floor + y_soft * 0.65, world_pos.y);
+				let mask_top = 1.0 - smoothstep(y_ceil - y_soft * 0.45, y_ceil + y_soft, world_pos.y);
+				let t_rad = clamp(sqrt(horiz_d2) / max(pad, 0.25), 0.0, 1.0);
+				let one_m = 1.0 - t_rad * t_rad;
+				let w = mask_bot * mask_top * one_m * one_m / (1.0 + 0.08 * horiz_d2);
+				glow = glow + Lgt.color_kind.rgb * (w * 0.14 * rim);
+			}
+		}
+		k = k + 1u;
+	}
+	return glow;
+}
+`
+
+func StackLightWGSLAt(group, binding uint32) string {
+	return fmt.Sprintf("%s\n@group(%d) @binding(%d) var<uniform> stack_lights: StackLightUniform;\n%s",
+		stackLightStructsWGSL, group, binding, stackLightFunctionsWGSL)
+}
+
+const (
+	streetZSliceCount  = 128
+	maxStreetGPULights = 1024
+
+	// StreetLightUniformSize is the exact 16-byte-aligned size of StreetLightUniform in WGSL (51,248 bytes < 64 KB).
+	StreetLightUniformSize = 48 + streetZSliceCount*16 + maxStreetGPULights*48
+
+	streetOffSliceMeta = 48
+	streetOffLights    = streetOffSliceMeta + streetZSliceCount*16
+)
+
+const (
+	streetKindLamp    uint8 = 0 // streetlamps from playground-scene.json
+	streetKindLantern uint8 = 1 // chochin / suzuran lantern rows
+	streetKindWindow  uint8 = 2 // window_lit* directional spill lights
+	streetKindShop    uint8 = 3 // 1F shop3d_lamp_* / cooler interior lights
+	streetKindSign    uint8 = 4 // glowing signs, fascia, terrace ground lamps
+)
+
+type streetLightNode struct {
+	pos       math3d.Vec3
+	radius    float32
+	color     math3d.Vec3 // linear RGB * base radiance
+	kind      uint8
+	dir       math3d.Vec3 // outward normal for directional spill lights
+	dirWeight float32     // 0 = omnidirectional, >0 = hemisphere directional spill
+	priority  float32
+}
+
+// streetLightSystem manages up to 1,024 real 3D PBR street lights sorted along Z and indexed by
+// 128 contiguous Z-slice intervals (zero per-cell truncation, zero cell-boundary seams).
+type streetLightSystem struct {
+	buf       *gpu.Buffer
+	built     bool
+	boundsMin math3d.Vec3
+	boundsMax math3d.Vec3
+	invSliceZ float32
+	allLights []streetLightNode
+	lights    []streetLightNode
+	counts    [5]int
+	active    int
+	scratch   [StreetLightUniformSize]byte
+}
+
+func NewStreetLightSystem(cx *core.Scope, dev *gpu.Device) (*streetLightSystem, error) {
+	if dev == nil {
+		return nil, gpu.Error{Code: gpu.ErrDeviceLost, Message: "street_lights: nil device"}
+	}
+	buf, err := dev.CreateBuffer(cx, gpu.BufferDesc{
+		Label:    "street.street_lights.uniform",
+		Usage:    gpu.UsageUniform,
+		Size:     StreetLightUniformSize,
+		Retained: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create street light uniform buffer: %w", err)
+	}
+	sys := &streetLightSystem{buf: buf}
+	dev.WriteBuffer(buf, 0, sys.scratch[:])
+	return sys, nil
+}
+
+func (s *streetLightSystem) Buffer() *gpu.Buffer {
+	if s == nil {
+		return nil
+	}
+	return s.buf
+}
+
+func (s *streetLightSystem) TotalCount() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.allLights)
+}
+
+func (s *streetLightSystem) ActiveCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.active
+}
+
+func isStorefrontGlassMaterial(mat streetMaterial) bool {
+	nl := strings.ToLower(mat.Name)
+	if strings.Contains(nl, "car_") || strings.Contains(nl, "kei_") || strings.Contains(nl, "window_lit") || strings.Contains(nl, "halo") || strings.Contains(nl, "stack") || strings.Contains(nl, "tower") {
+		return false
+	}
+	if strings.Contains(nl, "shop_glass") || strings.Contains(nl, "storefront") || strings.Contains(nl, "shop_window") || strings.Contains(nl, "display_glass") || strings.Contains(nl, "cafe_glass") {
+		return true
+	}
+	return mat.AlphaMode == "BLEND" && strings.Contains(nl, "glass")
+}
+
+func classifyStreetLightMaterial(mat streetMaterial) (kind uint8, col math3d.Vec3, ok bool) {
+	nl := strings.ToLower(mat.Name)
+	// Skip additive fake halo decals and unlit dark glass.
+	if strings.Contains(nl, "halo") || (mat.AlphaMode == "BLEND" && strings.Contains(nl, "glow")) {
+		return 0, math3d.Vec3{}, false
+	}
+	if strings.Contains(nl, "glass") && mat.PBR.Emissive.LenSq() < 0.01 && mat.EmissiveTexIdx < 0 {
+		return 0, math3d.Vec3{}, false
+	}
+
+	normCol := func(c, fallback math3d.Vec3) math3d.Vec3 {
+		m := max(c.X, max(c.Y, c.Z))
+		if m > 0.05 {
+			return c.Scale(1.0 / m)
+		}
+		return fallback
+	}
+
+	// 1. Lanterns / chochin rows along both sides of Shotengai.
+	if strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") || strings.Contains(nl, "suzuran_globe") {
+		base := normCol(mat.PBR.Emissive, normCol(mat.PBR.BaseColor, math3d.Vec3{X: 1.0, Y: 0.62, Z: 0.24}))
+		warm := math3d.Vec3{X: 1.0, Y: 0.58, Z: 0.22}
+		return streetKindLantern, base.Scale(0.35).Add(warm.Scale(0.65)), true
+	}
+
+	// 2. Lit upper-floor windows (window_lit*).
+	if strings.HasPrefix(nl, "window_lit") || (strings.Contains(nl, "window") && (mat.EmissiveTexIdx >= 0 || mat.PBR.Emissive.LenSq() > 0.01)) {
+		h := uint32(0)
+		for i := 0; i < len(nl); i++ {
+			h = h*31 + uint32(nl[i])
+		}
+		t := float32(h%8) / 7.0
+		return streetKindWindow, math3d.Vec3{
+			X: 1.00,
+			Y: 0.68 + 0.14*t,
+			Z: 0.30 + 0.16*t,
+		}, true
+	}
+
+	// 3. 1F 3D furnished shop interior lamps, pendants & beverage coolers.
+	if strings.Contains(nl, "shop3d") || strings.Contains(nl, "shop_lamp") || strings.Contains(nl, "pendant") || strings.Contains(nl, "interior_light") || strings.Contains(nl, "cooler") {
+		if strings.Contains(nl, "lamp") || strings.Contains(nl, "light") || strings.Contains(nl, "cooler") || strings.Contains(nl, "glow") || strings.Contains(nl, "pendant") || mat.PBR.Emissive.LenSq() > 0.01 || mat.EmissiveTexIdx >= 0 {
+			if strings.Contains(nl, "cooler") {
+				return streetKindShop, math3d.Vec3{X: 0.72, Y: 0.92, Z: 1.00}, true
+			}
+			base := normCol(mat.PBR.Emissive, math3d.Vec3{X: 1.0, Y: 0.78, Z: 0.42})
+			warm := math3d.Vec3{X: 1.0, Y: 0.78, Z: 0.42}
+			return streetKindShop, base.Scale(0.40).Add(warm.Scale(0.60)), true
+		}
+	}
+
+	// 4. Terrace ground lamps, neon/fascia signs, and other emissive street fixtures.
+	hasEmissive := mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0
+	if strings.Contains(nl, "terrace_lamp") || strings.Contains(nl, "ground_light") {
+		return streetKindSign, math3d.Vec3{X: 1.0, Y: 0.68, Z: 0.28}, true
+	}
+	if hasEmissive {
+		if strings.Contains(nl, "lamp") || strings.Contains(nl, "bulb") || strings.Contains(nl, "globe") || strings.Contains(nl, "interior") {
+			return streetKindShop, normCol(mat.PBR.Emissive, math3d.Vec3{X: 1.0, Y: 0.76, Z: 0.40}), true
+		}
+		col := normCol(mat.PBR.Emissive, normCol(mat.PBR.BaseColor, math3d.Vec3{X: 1.0, Y: 0.84, Z: 0.62}))
+		return streetKindSign, col, true
+	}
+	return 0, math3d.Vec3{}, false
+}
+
+// BuildFromScene extracts real 3D lights from Shotengai's streetlamps, lantern rows, lit windows,
+// 1F shop interior fixtures, terrace ground lights, and glowing signage.
+func (s *streetLightSystem) BuildFromScene(sc *streetScene) {
+	if s == nil || sc == nil {
+		return
+	}
+	streetEnd := sc.TowerInstStart
+	if streetEnd <= 0 || streetEnd > len(sc.Instances) {
+		streetEnd = len(sc.Instances)
+	}
+	streetInsts := sc.Instances[:streetEnd]
+
+	type clusterKey struct {
+		kind       uint8
+		gx, gy, gz int32
+	}
+	type clusterAcc struct {
+		kind      uint8
+		sumPos    math3d.Vec3
+		sumCol    math3d.Vec3
+		sumNrm    math3d.Vec3
+		areaSum   float32
+		weightSum float32
+		minP      math3d.Vec3
+		maxP      math3d.Vec3
+		isTerrace bool
+	}
+
+	buildExtracted := func(cellScale float32) []streetLightNode {
+		clusters := make(map[clusterKey]*clusterAcc, 640)
+		var keys []clusterKey
+		glassClusters := make(map[clusterKey]*clusterAcc, 128)
+		var glassKeys []clusterKey
+
+		for _, inst := range streetInsts {
+			if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+				continue
+			}
+			sm := sc.Meshes[inst.MeshID]
+			for _, p := range sm.Primitives {
+				if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
+					continue
+				}
+				mat := sc.Materials[p.MaterialID]
+				isShopGlass := isStorefrontGlassMaterial(mat)
+				kind, col, ok := classifyStreetLightMaterial(mat)
+				if !ok && !isShopGlass {
+					continue
+				}
+				nl := strings.ToLower(mat.Name)
+				isTerrace := strings.Contains(nl, "terrace_lamp") || strings.Contains(nl, "ground_light")
+
+				var cellXZ, cellY float32
+				if isShopGlass && !ok {
+					cellXZ, cellY = 4.8*cellScale, 3.8
+				} else {
+					switch kind {
+					case streetKindLantern:
+						cellXZ, cellY = 3.0*cellScale, 3.2
+					case streetKindWindow:
+						cellXZ, cellY = 4.6*cellScale, 3.4
+					case streetKindShop:
+						cellXZ, cellY = 3.8*cellScale, 3.4
+					default:
+						if isTerrace {
+							cellXZ, cellY = 3.8*cellScale, 2.5
+						} else {
+							cellXZ, cellY = 5.4*cellScale, 4.0
+						}
+					}
+				}
+				invXZ := 1.0 / float64(cellXZ)
+				invY := 1.0 / float64(cellY)
+
+				pos := p.Mesh.Positions
+				idx := p.Mesh.Indices
+				if len(pos) < 3 {
+					continue
+				}
+				triCount := len(idx) / 3
+				if len(idx) == 0 {
+					triCount = len(pos) / 3
+				}
+				for t := range triCount {
+					var i0, i1, i2 uint32
+					if len(idx) > 0 {
+						i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+					} else {
+						i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+					}
+					if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+						continue
+					}
+					wp0 := inst.World.TransformPoint(pos[i0])
+					wp1 := inst.World.TransformPoint(pos[i1])
+					wp2 := inst.World.TransformPoint(pos[i2])
+					cross := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+					area2 := cross.Len()
+					if area2 < 1e-4 {
+						continue
+					}
+					area := area2 * 0.5
+					cx := (wp0.X + wp1.X + wp2.X) * (1.0 / 3.0)
+					cy := (wp0.Y + wp1.Y + wp2.Y) * (1.0 / 3.0)
+					cz := (wp0.Z + wp1.Z + wp2.Z) * (1.0 / 3.0)
+
+					targetMap := clusters
+					targetKind := kind
+					if isShopGlass && !ok {
+						targetMap = glassClusters
+						targetKind = streetKindShop
+					}
+
+					k := clusterKey{
+						kind: targetKind,
+						gx:   int32(math.Floor(float64(cx) * invXZ)),
+						gy:   int32(math.Floor(float64(cy) * invY)),
+						gz:   int32(math.Floor(float64(cz) * invXZ)),
+					}
+					ca := targetMap[k]
+					if ca == nil {
+						ca = &clusterAcc{
+							kind:      targetKind,
+							minP:      wp0,
+							maxP:      wp0,
+							isTerrace: isTerrace,
+						}
+						targetMap[k] = ca
+						if isShopGlass && !ok {
+							glassKeys = append(glassKeys, k)
+						} else {
+							keys = append(keys, k)
+						}
+					}
+					for _, wp := range [3]math3d.Vec3{wp0, wp1, wp2} {
+						if wp.X < ca.minP.X {
+							ca.minP.X = wp.X
+						}
+						if wp.Y < ca.minP.Y {
+							ca.minP.Y = wp.Y
+						}
+						if wp.Z < ca.minP.Z {
+							ca.minP.Z = wp.Z
+						}
+						if wp.X > ca.maxP.X {
+							ca.maxP.X = wp.X
+						}
+						if wp.Y > ca.maxP.Y {
+							ca.maxP.Y = wp.Y
+						}
+						if wp.Z > ca.maxP.Z {
+							ca.maxP.Z = wp.Z
+						}
+					}
+					w := max(area, 0.02)
+					ca.sumPos = ca.sumPos.Add(math3d.Vec3{X: cx * w, Y: cy * w, Z: cz * w})
+					if !isShopGlass || ok {
+						ca.sumCol = ca.sumCol.Add(col.Scale(w))
+					}
+					ca.sumNrm = ca.sumNrm.Add(cross.Scale(0.5))
+					ca.areaSum += area
+					ca.weightSum += w
+					if isTerrace {
+						ca.isTerrace = true
+					}
+				}
+			}
+		}
+
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].kind != keys[j].kind {
+				return keys[i].kind < keys[j].kind
+			}
+			if keys[i].gz != keys[j].gz {
+				return keys[i].gz < keys[j].gz
+			}
+			if keys[i].gx != keys[j].gx {
+				return keys[i].gx < keys[j].gx
+			}
+			return keys[i].gy < keys[j].gy
+		})
+
+		nodes := make([]streetLightNode, 0, len(sc.Config.Points)+len(keys)+len(glassKeys))
+
+		// 1. All configured Shotengai streetlamps.
+		for _, p := range sc.Config.Points {
+			col := parseHexRGB(p.Color, math3d.Vec3{X: 1.0, Y: 0.74, Z: 0.40})
+			rng := p.Distance
+			if rng < 22.0 {
+				rng = 22.0
+			}
+			if rng > 26.0 {
+				rng = 26.0
+			}
+			rad := float32(1.32 + math.Min(float64(p.Intensity)/105.0, 1.15))
+			nodes = append(nodes, streetLightNode{
+				pos:       math3d.Vec3{X: p.Pos[0], Y: p.Pos[1], Z: p.Pos[2]},
+				radius:    rng,
+				color:     col.Scale(rad),
+				kind:      streetKindLamp,
+				dirWeight: 0,
+				priority:  rad * rng,
+			})
+		}
+
+		// 2. Extracted lanterns, lit windows, 1F shop interior lights, and glowing signs/terrace lamps.
+		var shopLightPositions []math3d.Vec3
+		for _, k := range keys {
+			ca := clusters[k]
+			if ca.weightSum <= 0 {
+				continue
+			}
+			if ca.areaSum < 0.04 && ca.kind != streetKindLantern && ca.kind != streetKindShop {
+				continue
+			}
+			invW := 1.0 / ca.weightSum
+			pos := ca.sumPos.Scale(invW)
+			col := ca.sumCol.Scale(invW)
+			maxC := max(col.X, max(col.Y, col.Z))
+			if maxC > 1e-4 {
+				col = col.Scale(1.0 / maxC)
+			}
+
+			nrmLen := ca.sumNrm.Len()
+			var outNrm math3d.Vec3
+			if nrmLen > 1e-4 {
+				outNrm = ca.sumNrm.Scale(1.0 / nrmLen)
+			}
+			areaBoost := float32(0.80 + 0.25*math.Min(math.Sqrt(float64(max(ca.areaSum, 0.1))), 2.6))
+
+			var radius, rad, dirWeight, prioMul float32
+			prioMul = 1.0
+			switch ca.kind {
+			case streetKindLantern:
+				pos.Y -= 0.28
+				radius = 11.8
+				rad = 1.02 * areaBoost
+				dirWeight = 0
+				prioMul = 2.5
+			case streetKindWindow:
+				radius = 9.2
+				rad = 1.20 * areaBoost
+				if nrmLen > 1e-4 && math.Abs(float64(outNrm.Y)) < 0.85 {
+					pos = pos.Add(outNrm.Scale(0.45))
+					dirWeight = 0.82
+				}
+			case streetKindShop:
+				radius = 8.8
+				rad = 2.35 * areaBoost
+				dirWeight = 0
+				prioMul = 2.4
+				shopLightPositions = append(shopLightPositions, pos)
+			default:
+				if ca.isTerrace {
+					pos.Y += 0.25
+					radius = 7.2
+					rad = 1.15 * areaBoost
+					dirWeight = 0
+				} else {
+					radius = 8.5
+					rad = 1.00 * areaBoost
+					if nrmLen > 1e-4 && math.Abs(float64(outNrm.Y)) < 0.85 {
+						pos = pos.Add(outNrm.Scale(0.40))
+						dirWeight = 0.72
+					}
+				}
+			}
+
+			nodes = append(nodes, streetLightNode{
+				pos:       pos,
+				radius:    radius,
+				color:     col.Scale(rad),
+				kind:      ca.kind,
+				dir:       outNrm,
+				dirWeight: dirWeight,
+				priority:  rad * radius * prioMul,
+			})
+		}
+
+		// 3. Auto-synthesize warm 1F shop interior ceiling lights behind every storefront glass bay
+		// that does not already have a nearby extracted shop3d interior lamp.
+		sort.Slice(glassKeys, func(i, j int) bool {
+			if glassKeys[i].gz != glassKeys[j].gz {
+				return glassKeys[i].gz < glassKeys[j].gz
+			}
+			return glassKeys[i].gx < glassKeys[j].gx
+		})
+		for idx, gk := range glassKeys {
+			ca := glassClusters[gk]
+			if ca.weightSum <= 0 || ca.areaSum < 0.6 {
+				continue
+			}
+			invW := 1.0 / ca.weightSum
+			glassPos := ca.sumPos.Scale(invW)
+
+			outNrm := math3d.Vec3{X: ca.sumNrm.X, Y: 0, Z: ca.sumNrm.Z}
+			if outNrm.LenSq() < 1e-4 {
+				if glassPos.X >= 0 {
+					outNrm = math3d.Vec3{X: -1, Y: 0, Z: 0}
+				} else {
+					outNrm = math3d.Vec3{X: 1, Y: 0, Z: 0}
+				}
+			} else {
+				outNrm = outNrm.Norm()
+				toStreet := math3d.Vec3{X: -glassPos.X, Y: 0, Z: 0}
+				if outNrm.Dot(toStreet) < 0 {
+					outNrm = outNrm.Scale(-1)
+				}
+			}
+
+			shopPos := glassPos.Sub(outNrm.Scale(1.85))
+			shopPos.Y = ca.maxP.Y - 0.35
+			if shopPos.Y < glassPos.Y+0.35 {
+				shopPos.Y = glassPos.Y + 0.35
+			}
+
+			covered := false
+			for _, sp := range shopLightPositions {
+				if sp.Sub(shopPos).LenSq() < 2.4*2.4 || sp.Sub(glassPos).LenSq() < 2.2*2.2 {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+
+			t := float32((idx*7+3)%9) / 8.0
+			shopCol := math3d.Vec3{
+				X: 1.00,
+				Y: 0.72 + 0.16*t,
+				Z: 0.36 + 0.24*t,
+			}
+			radius := float32(8.8)
+			rad := float32(2.25)
+			nodes = append(nodes, streetLightNode{
+				pos:       shopPos,
+				radius:    radius,
+				color:     shopCol.Scale(rad),
+				kind:      streetKindShop,
+				dir:       outNrm,
+				dirWeight: 0,
+				priority:  rad * radius * 2.4,
+			})
+			shopLightPositions = append(shopLightPositions, shopPos)
+		}
+		return nodes
+	}
+
+	cellScale := float32(1.0)
+	nodes := buildExtracted(cellScale)
+	for len(nodes) > maxStreetGPULights && cellScale < 2.4 {
+		cellScale *= 1.15
+		nodes = buildExtracted(cellScale)
+	}
+	s.allLights = nodes
+	s.counts = [5]int{}
+	if len(nodes) == 0 {
+		s.built = false
+		return
+	}
+	for _, n := range nodes {
+		if int(n.kind) < len(s.counts) {
+			s.counts[n.kind]++
+		}
+	}
+	s.built = true
+}
+
+func (s *streetLightSystem) Update(dev *gpu.Device, atmo AtmosphereState, camPos math3d.Vec3) {
+	if s == nil || dev == nil || s.buf == nil || !s.buf.Valid() || !s.built {
+		return
+	}
+
+	nightScale := clamp01(atmo.NightGlow / 1.25)
+	clear(s.scratch[:])
+
+	putF32 := func(off int, v float32) {
+		binary.LittleEndian.PutUint32(s.scratch[off:off+4], math.Float32bits(v))
+	}
+	putU32 := func(off int, v uint32) {
+		binary.LittleEndian.PutUint32(s.scratch[off:off+4], v)
+	}
+
+	if nightScale <= 0.004 || len(s.allLights) == 0 {
+		s.active = 0
+		s.lights = s.lights[:0]
+		putF32(32, nightScale)
+		putF32(36, 0)
+		putF32(40, 0)
+		putF32(44, 1.0)
+		dev.WriteBuffer(s.buf, 0, s.scratch[:])
+		return
+	}
+
+	if len(s.allLights) > maxStreetGPULights {
+		type camCand struct {
+			idx   int
+			score float32
+		}
+		cands := make([]camCand, len(s.allLights))
+		for i, n := range s.allLights {
+			distSq := n.pos.Sub(camPos).LenSq()
+			nearBoost := float32(1.0)
+			if distSq < 115.0*115.0 {
+				nearBoost = 128.0
+			}
+			cands[i] = camCand{
+				idx:   i,
+				score: nearBoost * n.priority / (1.0 + 0.003*distSq),
+			}
+		}
+		sort.Slice(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
+		s.lights = s.lights[:0]
+		for i := range maxStreetGPULights {
+			s.lights = append(s.lights, s.allLights[cands[i].idx])
+		}
+	} else {
+		s.lights = append(s.lights[:0], s.allLights...)
+	}
+
+	// Sort all active street lights strictly by world Z so every Z-slice maps to a contiguous
+	// [start, end) range in the light array — zero index buffer, zero per-cell light eviction!
+	sort.Slice(s.lights, func(i, j int) bool {
+		if s.lights[i].pos.Z != s.lights[j].pos.Z {
+			return s.lights[i].pos.Z < s.lights[j].pos.Z
+		}
+		if s.lights[i].pos.X != s.lights[j].pos.X {
+			return s.lights[i].pos.X < s.lights[j].pos.X
+		}
+		return s.lights[i].pos.Y < s.lights[j].pos.Y
+	})
+	selected := s.lights
+
+	bmin := math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32}
+	bmax := math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32}
+	for _, n := range selected {
+		if n.pos.X-n.radius < bmin.X {
+			bmin.X = n.pos.X - n.radius
+		}
+		if n.pos.Y-n.radius < bmin.Y {
+			bmin.Y = n.pos.Y - n.radius
+		}
+		if n.pos.Z-n.radius < bmin.Z {
+			bmin.Z = n.pos.Z - n.radius
+		}
+		if n.pos.X+n.radius > bmax.X {
+			bmax.X = n.pos.X + n.radius
+		}
+		if n.pos.Y+n.radius > bmax.Y {
+			bmax.Y = n.pos.Y + n.radius
+		}
+		if n.pos.Z+n.radius > bmax.Z {
+			bmax.Z = n.pos.Z + n.radius
+		}
+	}
+	// Pad bounds generously so neither diffuse falloff nor 62m wet-road reflections ever clip at AABB edges.
+	bmin.X -= 80.0
+	bmin.Y -= 50.0
+	bmin.Z -= 64.0
+	bmax.X += 80.0
+	bmax.Y += 60.0
+	bmax.Z += 64.0
+
+	spanZ := max(bmax.Z-bmin.Z, 32.0)
+	s.boundsMin = bmin
+	s.boundsMax = bmax
+	s.invSliceZ = float32(streetZSliceCount) / spanZ
+
+	activeCount := len(selected)
+	s.active = activeCount
+
+	putF32(0, s.boundsMin.X)
+	putF32(4, s.boundsMin.Y)
+	putF32(8, s.boundsMin.Z)
+	putF32(12, s.invSliceZ)
+
+	putF32(16, s.boundsMax.X)
+	putF32(20, s.boundsMax.Y)
+	putF32(24, s.boundsMax.Z)
+	putF32(28, float32(streetZSliceCount))
+
+	putF32(32, nightScale)
+	putF32(36, float32(activeCount))
+	putF32(40, 0.0)
+	putF32(44, 1.0)
+
+	for i, n := range selected {
+		off := streetOffLights + i*48
+		putF32(off+0, n.pos.X)
+		putF32(off+4, n.pos.Y)
+		putF32(off+8, n.pos.Z)
+		putF32(off+12, n.radius)
+
+		c := n.color.Scale(nightScale)
+		putF32(off+16, c.X)
+		putF32(off+20, c.Y)
+		putF32(off+24, c.Z)
+		putF32(off+28, float32(n.kind))
+
+		putF32(off+32, n.dir.X)
+		putF32(off+36, n.dir.Y)
+		putF32(off+40, n.dir.Z)
+		putF32(off+44, n.dirWeight)
+	}
+
+	sliceD := float32(1.0) / s.invSliceZ
+	const wetReachZ = float32(62.0)
+	for sz := range streetZSliceCount {
+		z0 := s.boundsMin.Z + float32(sz)*sliceD
+		z1 := z0 + sliceD
+
+		diffStart := uint32(activeCount)
+		diffEnd := uint32(0)
+		wetStart := uint32(activeCount)
+		wetEnd := uint32(0)
+
+		for i, n := range selected {
+			ui := uint32(i)
+			if n.pos.Z+n.radius >= z0 && n.pos.Z-n.radius <= z1 {
+				if ui < diffStart {
+					diffStart = ui
+				}
+				if ui+1 > diffEnd {
+					diffEnd = ui + 1
+				}
+			}
+			reach := max(n.radius, wetReachZ)
+			if n.pos.Z+reach >= z0 && n.pos.Z-reach <= z1 {
+				if ui < wetStart {
+					wetStart = ui
+				}
+				if ui+1 > wetEnd {
+					wetEnd = ui + 1
+				}
+			}
+		}
+		if diffStart >= diffEnd {
+			diffStart, diffEnd = 0, 0
+		}
+		if wetStart >= wetEnd {
+			wetStart, wetEnd = 0, 0
+		}
+
+		metaOff := streetOffSliceMeta + sz*16
+		putU32(metaOff+0, diffStart)
+		putU32(metaOff+4, diffEnd)
+		putU32(metaOff+8, wetStart)
+		putU32(metaOff+12, wetEnd)
+	}
+
+	dev.WriteBuffer(s.buf, 0, s.scratch[:])
+}
+
+const streetLightStructsWGSL = `
+struct StreetGPULight {
+	pos_rad: vec4<f32>,    // xyz = world position, w = influence radius
+	color_kind: vec4<f32>, // rgb = linear radiance, w = kind (0=lamp,1=lantern,2=window,3=shop,4=sign)
+	dir_param: vec4<f32>,  // xyz = outward normal (for directional spill), w = directional weight
+}
+
+struct StreetLightUniform {
+	bounds_min: vec4<f32>, // xyz = padded min, w = invSliceZ
+	bounds_max: vec4<f32>, // xyz = padded max, w = zSliceCount (128)
+	params: vec4<f32>,     // x = nightScale, y = activeCount, z = 0, w = enabled
+	slice_meta: array<vec4<u32>, 128>,
+	lights: array<StreetGPULight, 1024>,
+}
+`
+
+const streetLightFunctionsWGSL = `
+fn street_in_bounds(p: vec3<f32>) -> bool {
+	return street_lights.params.w > 0.5 &&
+		street_lights.params.y > 0.5 &&
+		p.x >= street_lights.bounds_min.x && p.x <= street_lights.bounds_max.x &&
+		p.y >= street_lights.bounds_min.y && p.y <= street_lights.bounds_max.y &&
+		p.z >= street_lights.bounds_min.z && p.z <= street_lights.bounds_max.z;
+}
+
+fn shotengai_road_y(z: f32) -> f32 {
+	return clamp(2.0 + (z - 88.0) * 0.076, 0.5, 31.0);
+}
+
+fn wet_hash2(p: vec2<f32>) -> f32 {
+	let q = fract(p * vec2<f32>(0.1031, 0.1030));
+	let d = dot(q, q.yx + 33.33);
+	return fract((q.x + q.y) * d);
+}
+
+fn wet_noise2(p: vec2<f32>) -> f32 {
+	let i = floor(p);
+	let f = fract(p);
+	let u = f * f * (3.0 - 2.0 * f);
+	let a = wet_hash2(i);
+	let b = wet_hash2(i + vec2<f32>(1.0, 0.0));
+	let c = wet_hash2(i + vec2<f32>(0.0, 1.0));
+	let d = wet_hash2(i + vec2<f32>(1.0, 1.0));
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn eval_wet_pavement(world_pos: vec3<f32>, world_normal: vec3<f32>) -> vec4<f32> {
+	let rain_amt = atmo.sky_horizon.w;
+	let in_tower = stack_in_bounds(world_pos) && world_pos.y > stack_lights.bounds_min.w + 1.2;
+	if (rain_amt <= 0.01 || world_normal.y < 0.72 || in_tower) {
+		return vec4<f32>(world_normal, 0.0);
+	}
+	let up_mask = smoothstep(0.72, 0.90, world_normal.y);
+	let n1 = wet_noise2(world_pos.xz * 0.18);
+	let n2 = wet_noise2(world_pos.xz * 0.58 + vec2<f32>(11.3, 5.7));
+	let puddle = smoothstep(0.24, 0.72, n1 * 0.65 + n2 * 0.35);
+	let damp = mix(0.72, 0.98, puddle) * rain_amt * up_mask;
+
+	// Subtle brushed asphalt micro-grain + animated raindrop ripples in puddles.
+	let grain_x = (wet_noise2(vec2<f32>(world_pos.x * 5.5, world_pos.z * 0.85)) - 0.5) * 0.014;
+	let grain_z = (wet_noise2(vec2<f32>(world_pos.x * 1.4 + 19.1, world_pos.z * 2.6)) - 0.5) * 0.018;
+	let t = atmo.hemi_sky.w;
+	let cell = floor(world_pos.xz * 1.55);
+	let local = fract(world_pos.xz * 1.55) - vec2<f32>(0.5, 0.5);
+	let h = wet_hash2(cell);
+	let phase = fract(t * 1.35 + h);
+	let r_dist = length(local - (vec2<f32>(h, fract(h * 7.13)) - 0.5) * 0.45);
+	let ring = sin(max(r_dist - phase * 0.55, 0.0) * 34.0) * exp(-r_dist * 6.8) * (1.0 - phase);
+	let rip_dir = normalize(vec2<f32>(local.x + 0.0001, local.y + 0.0001));
+	let pert = vec2<f32>(grain_x, grain_z) * (1.0 - puddle * 0.55) + rip_dir * (ring * 0.016 * puddle);
+	let wet_n = normalize(vec3<f32>(world_normal.x + pert.x * rain_amt, world_normal.y, world_normal.z + pert.y * rain_amt));
+	return vec4<f32>(wet_n, damp);
+}
+
+fn eval_street_corridor_gi(
+	world_pos: vec3<f32>,
+	world_normal: vec3<f32>,
+	view_dir: vec3<f32>,
+	base_color: vec3<f32>,
+	metallic: f32,
+	dist: f32,
+	wet_f: f32,
+) -> vec3<f32> {
+	let in_tower = stack_in_bounds(world_pos) && world_pos.y > stack_lights.bounds_min.w + 1.2;
+	if (in_tower) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+
+	let n = normalize(world_normal);
+	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	var out_col = vec3<f32>(0.0, 0.0, 0.0);
+
+	// 1. Warm Shotengai global illumination for distant street blocks & mid-ground upper dark facades,
+	// avoiding per-light GPU loops far from the camera while eliminating pitch-black mid/far buildings.
+	if (night_t > 0.005) {
+		let corridor_x = 1.0 - smoothstep(18.0, 78.0, abs(world_pos.x));
+		let corridor_z = smoothstep(58.0, 108.0, world_pos.z) * (1.0 - smoothstep(445.0, 520.0, world_pos.z));
+		let corridor_mask = corridor_x * corridor_z * night_t;
+		if (corridor_mask > 0.002) {
+			let road_y = shotengai_road_y(world_pos.z);
+			let rel_h = world_pos.y - road_y;
+			let m = clamp(metallic, 0.0, 1.0);
+			// Lift near-black timber/charcoal albedos gently for indirect canyon bounce so dark facades retain form.
+			let gi_albedo = mix(base_color, max(base_color, vec3<f32>(0.15, 0.13, 0.14)), 0.62) * (1.0 - m);
+			let inward_dir = select(1.0, -1.0, world_pos.x >= 0.0);
+			let inward_x = clamp(inward_dir * n.x, 0.0, 1.0);
+			let wall_f = clamp(1.0 - abs(n.y), 0.0, 1.0);
+			let shape_w = 0.42 + 0.36 * inward_x + 0.24 * max(n.y, 0.0) + 0.22 * max(-n.y, 0.0);
+
+			let upper_mask = smoothstep(2.2, 7.5, rel_h) * (1.0 - smoothstep(18.0, 44.0, rel_h));
+			let mid_uplight = upper_mask * (0.45 + 0.55 * wall_f) * smoothstep(20.0, 48.0, dist) * 0.26;
+
+			let far_ramp = smoothstep(56.0, 108.0, dist);
+			let height_atten = (1.0 - smoothstep(8.0, 34.0, max(rel_h, 0.0))) * smoothstep(-8.0, -0.5, rel_h);
+			let z_mod = 0.88 + 0.12 * sin(world_pos.z * 0.19);
+			let far_bounce = far_ramp * height_atten * shape_w * z_mod * 0.62;
+
+			let h_mix = clamp((rel_h - 4.0) / 18.0, 0.0, 1.0);
+			let gi_tint = mix(vec3<f32>(1.00, 0.74, 0.42), vec3<f32>(0.68, 0.72, 0.88), h_mix);
+			out_col = out_col + gi_albedo * gi_tint * ((mid_uplight + far_bounce) * corridor_mask);
+		}
+	}
+
+	// 2. Rain-slicked street-canyon water coat: silvery-blue sky sheen down the open center lane
+	// framed by dark architectural silhouettes along both curbs so warm lantern/shop streaks pop.
+	if (wet_f > 0.01) {
+		let refl = reflect(-view_dir, n);
+		let ndotv = max(dot(n, view_dir), 0.001);
+		let omv = clamp(1.0 - ndotv, 0.0, 1.0);
+		let fresnel = mix(0.22, 0.88, omv * omv * omv * omv) * wet_f;
+
+		// Compensate for Shotengai's ~4.5 deg downhill slope so downhill reflections sample above the horizon.
+		let sky_dir = normalize(vec3<f32>(refl.x, max(refl.y + 0.15, 0.06), refl.z));
+		let raw_sky = sample_sky_dir(sky_dir);
+		let sky_sheen = raw_sky * 0.95 + (atmo.hemi_sky.rgb * 0.24 + vec3<f32>(0.042, 0.048, 0.062)) * night_t;
+
+		let in_canyon_z = smoothstep(70.0, 110.0, world_pos.z) * (1.0 - smoothstep(445.0, 495.0, world_pos.z));
+		let hit_x = world_pos.x + refl.x * 26.0;
+		let open_ray = 1.0 - smoothstep(4.6, 8.6, abs(hit_x));
+		let open_pos = 1.0 - smoothstep(4.4, 7.5, abs(world_pos.x));
+		let canyon_open = mix(1.0, open_ray * mix(0.26, 1.0, open_pos), in_canyon_z);
+
+		let side_warm = vec3<f32>(0.052, 0.035, 0.020) * night_t * in_canyon_z;
+		let bldg_sil = sky_sheen * 0.13 + side_warm;
+		let env_refl = mix(bldg_sil, sky_sheen, canyon_open);
+		let brush = 0.86 + 0.28 * wet_noise2(vec2<f32>(world_pos.x * 6.0, world_pos.z * 0.50));
+		out_col = out_col + env_refl * (fresnel * brush * 0.84);
+	}
+
+	return out_col;
+}
+
+fn eval_wet_light_streak(
+	to_l: vec3<f32>,
+	n: vec3<f32>,
+	fwd_xz: vec2<f32>,
+	right_xz: vec2<f32>,
+	sin_elev_v: f32,
+	wet_f: f32,
+	width_scale: f32,
+) -> vec2<f32> {
+	let s_fwd = dot(to_l.xz, fwd_xz);
+	if (s_fwd <= 0.25 || s_fwd >= 62.0) {
+		return vec2<f32>(0.0, 0.0);
+	}
+	let sigma_h = (mix(0.24, 0.13, wet_f) + s_fwd * mix(0.024, 0.013, wet_f)) * width_scale;
+	let perp_h = abs(dot(to_l.xz, right_xz));
+	if (perp_h >= sigma_h * 3.2) {
+		return vec2<f32>(0.0, 0.0);
+	}
+	let h_above = max(dot(to_l, n), 0.08);
+	let slant_d = sqrt(s_fwd * s_fwd + h_above * h_above);
+	let sin_elev_l = h_above / max(slant_d, 0.25);
+	let sigma_e = mix(0.30, 0.21, wet_f);
+	let d_elev = (sin_elev_l - sin_elev_v) / sigma_e;
+	let long_env = exp(-0.5 * d_elev * d_elev);
+	let lat_env = exp(-0.5 * (perp_h * perp_h) / max(sigma_h * sigma_h, 0.002));
+	let core_t = exp(-1.4 * (perp_h * perp_h) / max(sigma_h * sigma_h, 0.002)) * exp(-0.8 * d_elev * d_elev);
+	let t_z = clamp(s_fwd / 62.0, 0.0, 1.0);
+	let one_mz = 1.0 - t_z * t_z;
+	let dist_atten = (one_mz * one_mz) / (1.0 + 0.018 * s_fwd);
+	return vec2<f32>(lat_env * long_env * dist_atten, core_t);
+}
+
+fn eval_street_lights(
+	world_pos: vec3<f32>,
+	world_normal: vec3<f32>,
+	view_dir: vec3<f32>,
+	base_color: vec3<f32>,
+	metallic: f32,
+	roughness: f32,
+	dist: f32,
+) -> vec3<f32> {
+	if (!street_in_bounds(world_pos)) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+
+	let wet_info = eval_wet_pavement(world_pos, normalize(world_normal));
+	let n = wet_info.xyz;
+	let wet_f = wet_info.w;
+
+	// Focus real per-light diffuse PBR within ~114m of the camera (smoothly handing off to eval_street_corridor_gi),
+	// while wet-road reflections run down the entire street up to 300m.
+	let near_fade = 1.0 - smoothstep(68.0, 114.0, dist);
+	let do_diff = near_fade > 0.002;
+	let do_wet = wet_f > 0.02 && dist < 300.0;
+	if (!do_diff && !do_wet) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+
+	let max_s = max(street_lights.bounds_max.w - 1.0, 0.0);
+	let sz = u32(clamp((world_pos.z - street_lights.bounds_min.z) * street_lights.bounds_min.w, 0.0, max_s));
+	let meta = street_lights.slice_meta[sz];
+	let idx_start = select(meta.x, meta.z, do_wet);
+	let idx_end = select(meta.y, meta.w, do_wet);
+	if (idx_end <= idx_start) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+
+	let m = clamp(metallic, 0.0, 1.0);
+	let base_r = clamp(roughness, 0.12, 1.0);
+	let wet_r = mix(0.18, 0.045, wet_f);
+	let r = mix(base_r, min(base_r, wet_r), wet_f);
+	let alpha = r * r;
+	let a2 = max(alpha * alpha, 0.0025);
+	let eff_col = base_color * mix(1.0, 0.42, wet_f);
+	let kd_color = eff_col * (1.0 - m);
+	let f0 = mix(vec3<f32>(0.04 + 0.03 * wet_f), eff_col, m);
+	let ndotv = max(dot(n, view_dir), 0.001);
+	let one_m_v = clamp(1.0 - ndotv, 0.0, 1.0);
+	let pow5 = one_m_v * one_m_v * one_m_v * one_m_v * one_m_v;
+	let f_schlick = f0 + (vec3<f32>(1.0, 1.0, 1.0) - f0) * (pow5 * (1.0 - r * 0.45));
+
+	let refl = reflect(-view_dir, n);
+	let refl_xz_len = length(refl.xz);
+	let inv_refl_xz = 1.0 / max(refl_xz_len, 0.0001);
+	let fwd_xz = vec2<f32>(
+		select(0.0, refl.x * inv_refl_xz, refl_xz_len > 0.001),
+		select(-1.0, refl.z * inv_refl_xz, refl_xz_len > 0.001),
+	);
+	let right_xz = vec2<f32>(-fwd_xz.y, fwd_xz.x);
+	let sin_elev_v = clamp(dot(view_dir, n), 0.03, 0.85);
+	let wet_fresnel = mix(0.28, 0.94, pow5) * wet_f;
+	let road_corridor = abs(world_pos.x) < 14.5;
+
+	var acc = vec3<f32>(0.0, 0.0, 0.0);
+	var wet_refl_acc = vec3<f32>(0.0, 0.0, 0.0);
+	var k: u32 = idx_start;
+
+	for (var step: u32 = 0u; step < 512u; step = step + 1u) {
+		if (k >= idx_end) {
+			break;
+		}
+		let Lgt = street_lights.lights[k];
+		let to_l = Lgt.pos_rad.xyz - world_pos;
+		let rad = Lgt.pos_rad.w;
+		let kind_w = Lgt.color_kind.w;
+		let is_lamp = kind_w < 0.5;
+		let is_lantern = kind_w > 0.5 && kind_w < 1.5;
+		let is_shop = kind_w > 2.5 && kind_w < 3.5;
+
+		// 1. Near-camera direct 3D diffuse + dry specular illumination (100% zero-eviction).
+		if (do_diff && abs(to_l.z) < rad && abs(to_l.x) < rad) {
+			let d2 = dot(to_l, to_l);
+			if (d2 < rad * rad) {
+				let d = sqrt(max(d2, 0.04));
+				let l_dir = to_l / d;
+				let ndotl = dot(n, l_dir);
+
+				let base_wrap = select(0.12, 0.26, kind_w >= 0.5 && kind_w <= 2.5);
+				let wrap = select(base_wrap, 0.55, is_shop);
+				let ndotl_w = clamp((ndotl + wrap) / (1.0 + wrap), 0.0, 1.0);
+
+				let t_rad = clamp(d / max(rad, 0.25), 0.0, 1.0);
+				let one_m = 1.0 - t_rad * t_rad;
+				let win = one_m * one_m;
+				let decay_k = select(select(0.22, 0.14, is_shop), 0.16, is_lantern);
+				let phys = 1.0 / (1.0 + decay_k * d2);
+
+				var dir_mask = 1.0;
+				if (Lgt.dir_param.w > 0.01) {
+					let out_cos = dot(-l_dir, Lgt.dir_param.xyz);
+					let hemi = smoothstep(-0.22, 0.38, out_cos);
+					dir_mask = mix(1.0, hemi, Lgt.dir_param.w);
+				}
+
+				let atten_diff = win * phys * dir_mask;
+				if (atten_diff > 0.0004 && (ndotl_w > 0.001 || is_shop)) {
+					let h_vec = normalize(view_dir + l_dir);
+					let ndoth = max(dot(n, h_vec), 0.0);
+					let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+					let d_ggx = a2 / max(3.14159265 * denom * denom, 0.02);
+					let spec = f_schlick * (d_ggx * 0.14 * max(ndotl, 0.0) * (1.0 - wet_f * 0.75));
+					let diff = kd_color * (ndotl_w * 0.52);
+					let shop_bounce = select(vec3<f32>(0.0, 0.0, 0.0), (kd_color * 0.28 + vec3<f32>(0.020, 0.015, 0.011)) * win, is_shop);
+					acc = acc + Lgt.color_kind.rgb * ((diff + shop_bounce + spec) * atten_diff);
+				}
+			}
+		}
+
+		// 2. Sloped-road anisotropic wet reflection streaks (lantern rows, lamps, bollards, signs & 1F shops).
+		if (do_wet) {
+			let ok_corridor = !road_corridor || abs(Lgt.pos_rad.x) < 25.0;
+			let h_above = dot(to_l, n);
+			if (ok_corridor && h_above > 0.08 && h_above < 26.0) {
+				var streak_val = 0.0;
+				var core_t = 0.0;
+				if (is_lantern) {
+					let s0 = eval_wet_light_streak(to_l + vec3<f32>(0.0, -0.04, -0.62), n, fwd_xz, right_xz, sin_elev_v, wet_f, 0.84);
+					let s1 = eval_wet_light_streak(to_l + vec3<f32>(0.0, 0.04, 0.62), n, fwd_xz, right_xz, sin_elev_v, wet_f, 0.84);
+					streak_val = (s0.x + s1.x) * 0.64;
+					core_t = max(s0.y, s1.y);
+				} else {
+					let w_scale = select(select(1.10, 1.80, is_shop), 1.15, is_lamp);
+					let s0 = eval_wet_light_streak(to_l, n, fwd_xz, right_xz, sin_elev_v, wet_f, w_scale);
+					streak_val = s0.x;
+					core_t = s0.y;
+				}
+				if (streak_val > 0.0005) {
+					let max_c = max(Lgt.color_kind.x, max(Lgt.color_kind.y, Lgt.color_kind.z));
+					let hot_white = vec3<f32>(1.0, 0.90, 0.72) * max_c;
+					let white_mix = core_t * select(0.24, 0.62, is_lamp || is_lantern);
+					let streak_col = mix(Lgt.color_kind.rgb, hot_white, white_mix);
+					let refl_gain = select(select(0.82, 0.48, is_shop), 1.25, is_lamp || is_lantern);
+					wet_refl_acc = wet_refl_acc + streak_col * (streak_val * wet_fresnel * refl_gain);
+				}
+			}
+		}
+
+		k = k + 1u;
+	}
+
+	let acc_luma = dot(acc, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let diff_out = (acc / (1.0 + acc_luma * 0.42)) * near_fade;
+	let refl_luma = dot(wet_refl_acc, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let refl_out = wet_refl_acc / (1.0 + refl_luma * 0.08);
+	return diff_out + refl_out;
+}
+
+fn eval_street_glass_glow(world_pos: vec3<f32>, world_normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+	if (!street_in_bounds(world_pos)) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+	let max_s = max(street_lights.bounds_max.w - 1.0, 0.0);
+	let sz = u32(clamp((world_pos.z - street_lights.bounds_min.z) * street_lights.bounds_min.w, 0.0, max_s));
+	let meta = street_lights.slice_meta[sz];
+	let idx_start = meta.x;
+	let idx_end = meta.y;
+	if (idx_end <= idx_start) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+	let n = normalize(world_normal);
+	let rim = 0.45 + 0.55 * pow(clamp(1.0 - abs(dot(n, view_dir)), 0.0, 1.0), 1.6);
+	var glow = vec3<f32>(0.0, 0.0, 0.0);
+	var k: u32 = idx_start;
+	for (var step: u32 = 0u; step < 384u; step = step + 1u) {
+		if (k >= idx_end) {
+			break;
+		}
+		let Lgt = street_lights.lights[k];
+		if (Lgt.color_kind.w > 2.5 && Lgt.color_kind.w < 3.5) {
+			let to_l = Lgt.pos_rad.xyz - world_pos;
+			if (abs(to_l.z) < 6.0 && abs(to_l.x) < 6.0) {
+				let d2 = dot(to_l, to_l);
+				if (d2 < 36.0) {
+					let t = clamp(sqrt(d2) / 6.0, 0.0, 1.0);
+					let one_m = 1.0 - t * t;
+					glow = glow + Lgt.color_kind.rgb * (one_m * one_m * (0.045 + 0.12 * rim));
+				}
+			}
+		}
+		k = k + 1u;
+	}
+	return glow;
+}
+`
+
+func StreetLightWGSLAt(group, binding uint32) string {
+	return fmt.Sprintf("%s\n@group(%d) @binding(%d) var<uniform> street_lights: StreetLightUniform;\n%s",
+		streetLightStructsWGSL, group, binding, streetLightFunctionsWGSL)
 }

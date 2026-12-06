@@ -49,5 +49,5 @@ require (
 
 replace (
 	github.com/nsgo-dev/game => ../game
-	github.com/nsgo-dev/nsgo => ../nsgo
+	github.com/nsgo-dev/nsgo => ../nsgo-wt-pan-focus
 )
