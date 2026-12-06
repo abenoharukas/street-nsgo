@@ -372,16 +372,50 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 					strength = es.EmissiveStrength
 				}
 			}
-			// playground_street_rt.glb bakes emissive in physical nits for ThreeRT;
-			// compress high nit values smoothly so signs and lanterns keep color and detail.
-			if strength > 3.0 {
-				strength = 0.95 + float32(math.Log1p(float64(strength-3.0)))*0.28
+			// playground_street_rt.glb bakes emissive in physical nits (up to 5800 nits) for ThreeRT;
+			// compress and hard-cap emissive strength so no billboard or window ever blows out to chalky white.
+			if strength > 1.0 {
+				strength = 0.45 + float32(math.Log1p(float64(strength-1.0)))*0.11
+			}
+			if strength > 1.05 {
+				strength = 1.05
 			}
 			mat.PBR.Emissive = math3d.Vec3{
 				X: m.EmissiveFactor[0] * strength,
 				Y: m.EmissiveFactor[1] * strength,
 				Z: m.EmissiveFactor[2] * strength,
 			}
+		}
+		// Honor KHR_materials_transmission on architectural/vehicle glass (e.g. shop_glass, car_glass)
+		// so 1F storefronts reveal their real 3D furnished & lit interiors behind translucent tinted glass.
+		if rawTrans, ok := m.Extensions["KHR_materials_transmission"]; ok {
+			var tr struct {
+				TransmissionFactor float32 `json:"transmissionFactor"`
+			}
+			nameLower := strings.ToLower(m.Name)
+			isGlass := strings.Contains(nameLower, "glass") || strings.Contains(nameLower, "lens")
+			if isGlass && json.Unmarshal(rawTrans, &tr) == nil && tr.TransmissionFactor > 0.35 {
+				mat.AlphaMode = "BLEND"
+				alpha := 1.0 - tr.TransmissionFactor*0.84
+				if alpha < 0.14 {
+					alpha = 0.14
+				}
+				if alpha > 0.45 {
+					alpha = 0.45
+				}
+				mat.PBR.Alpha = alpha
+				if mat.PBR.Roughness > 0.12 {
+					mat.PBR.Roughness = 0.08
+				}
+			}
+		}
+		// Lit window materials bake warm interior colors into baseColorTexture as well as emissiveTexture;
+		// darken their daytime diffuse albedo to dark reflective glass so they look unlit in daylight
+		// and glow smoothly via emissiveTexture once NightGlow ramps up at dusk/night.
+		if strings.HasPrefix(strings.ToLower(m.Name), "window_lit") && mat.EmissiveTexIdx >= 0 {
+			mat.PBR.BaseColor = math3d.Vec3{X: 0.07, Y: 0.10, Z: 0.15}
+			mat.PBR.Roughness = 0.08
+			mat.PBR.Metallic = 0.12
 		}
 		out.Materials[matBase+i] = mat
 	}

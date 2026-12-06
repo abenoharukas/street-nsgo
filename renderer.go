@@ -92,10 +92,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
-	let mapped = aces_tonemap(lit * atmo.params.z);
-	let srgb = linear_to_srgb(mapped);
-	// Preserve mild HDR energy above 1.0 on bright emissive/sunlit highlights so PostStack3D Bloom picks them up cleanly.
-	let hdr_boost = max(lit * atmo.params.z - vec3<f32>(1.15, 1.15, 1.15), vec3<f32>(0.0, 0.0, 0.0)) * 0.22;
+	let exposed = lit * atmo.params.z;
+	// Soft luminance-preserving shoulder + hard night brightness ceiling so signs/windows
+	// keep crisp lettering and warm color saturation instead of clipping to harsh pure white.
+	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	let max_lin = mix(1.0, 0.72, night_t);
+	let mapped_raw = aces_tonemap(exposed);
+	let luma = dot(mapped_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let luma_cap = (luma * max_lin) / max(luma + max_lin * 0.45, 0.0001);
+	let mapped = mapped_raw * select(1.0, min(luma_cap / max(luma, 0.0001), 1.0), luma > 0.0001);
+	let srgb = min(linear_to_srgb(mapped), vec3<f32>(0.90, 0.90, 0.90));
+	// Gentle capped HDR energy for soft Bloom halo without ever overexposing sign faces.
+	let hdr_boost = min(max(exposed - vec3<f32>(1.15, 1.15, 1.15), vec3<f32>(0.0, 0.0, 0.0)) * 0.14, vec3<f32>(0.22, 0.22, 0.22));
 	return vec4<f32>(srgb + hdr_boost, 1.0);
 }
 `
@@ -153,13 +161,15 @@ fn fs_blend(in: VertexOut) -> @location(0) vec4<f32> {
 		discard;
 	}
 	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
-	let glow = pbr_draw.emissive.rgb * em_texel.rgb + pbr_draw.base_color.rgb * texel.rgb * 0.65;
-	let mapped = aces_tonemap(glow * atmo.params.z * 0.65);
+	let glow = pbr_draw.emissive.rgb * em_texel.rgb + pbr_draw.base_color.rgb * texel.rgb * 0.95;
+	let mapped = aces_tonemap(glow * max(atmo.params.z, 0.85));
 
+	// Wide, natural smooth falloff: keep the baked radial lightmap broad and soft
+	// across the terrace paving while fading cleanly to 0.0 at the quad edge.
 	let edge = clamp(1.0 - radial_d, 0.0, 1.0);
-	let radial_falloff = edge * edge * (3.0 - 2.0 * edge);
-	let night_scale = clamp((atmo.fog_color.w - 0.14) / 0.86, 0.0, 1.15);
-	var falloff = texel.a * texel.a * radial_falloff * 0.55 * night_scale;
+	let wide_pool = pow(edge, 1.55);
+	let night_scale = clamp(atmo.fog_color.w / 1.05, 0.0, 1.2);
+	var falloff = pow(texel.a, 0.72) * wide_pool * 0.78 * night_scale;
 	if (falloff <= 0.002) {
 		discard;
 	}
@@ -311,24 +321,24 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("draw layout: %w", err)
 	}
 
-	// Offscreen HDR + Depth post-processing stack (SSAO + Bloom).
+	// Offscreen HDR + Depth post-processing stack (clean subtle SSAO + soft atmospheric Bloom).
 	ssaoCfg := render3d.DefaultSSAOConfig()
-	ssaoCfg.Radius = 1.8
-	ssaoCfg.Bias = 0.05
-	ssaoCfg.Intensity = 1.45
-	ssaoCfg.Power = 1.6
-	ssaoCfg.SampleCount = 8
-	ssaoCfg.BlurRadius = 1
-	ssaoCfg.DepthThreshold = 0.5
+	ssaoCfg.Radius = 0.72
+	ssaoCfg.Bias = 0.04
+	ssaoCfg.Intensity = 0.62
+	ssaoCfg.Power = 1.35
+	ssaoCfg.SampleCount = 12
+	ssaoCfg.BlurRadius = 2
+	ssaoCfg.DepthThreshold = 0.22
 	ssaoCfg.Near = 1.0
 	ssaoCfg.Far = 6000.0
 
 	bloomCfg := render3d.DefaultBloomConfig()
-	bloomCfg.Threshold = 0.85
+	bloomCfg.Threshold = 0.86
 	bloomCfg.SoftKnee = 0.45
-	bloomCfg.Intensity = 0.36
-	bloomCfg.Radius = 1.8
-	bloomCfg.BlurPasses = 3
+	bloomCfg.Intensity = 0.26
+	bloomCfg.Radius = 2.8
+	bloomCfg.BlurPasses = 4
 	bloomCfg.HalfRes = true
 
 	r.post, err = render3d.NewPostStack3D(cx, dev, render3d.PostStack3DOptions{
@@ -355,8 +365,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	r.csmCfg.Resolution = 1024
 	r.csmCfg.SplitLambda = 0.78
 	r.csmCfg.MaxShadowDistance = 280
-	r.csmCfg.DepthBias = 0.0008
-	r.csmCfg.NormalBias = 0.05
+	r.csmCfg.DepthBias = 0.0022
+	r.csmCfg.NormalBias = 0.10
 	r.csmCfg.CasterPadding = 120
 	r.csmCfg.MaxCasters = 64
 	r.csmCfg.Retained = true
@@ -566,16 +576,21 @@ func (r *Renderer) AttachScene(sc *streetScene) {
 
 	r.allPoints = make([]render3d.PointLight, 0, len(cfg.Points))
 	for _, p := range cfg.Points {
-		// Scale Three.js/ThreeRT point intensities for PBR shader range.
-		intensity := p.Intensity * 0.12
-		if intensity > 45 {
-			intensity = 45
+		// Calibrate Three.js point intensities for PBR Cook-Torrance (1/(pi*d^2)) shading so streetlamps
+		// and lantern rows visibly bathe surrounding dark brick walls, stairs, awnings, and road in warm light.
+		intensity := p.Intensity * 2.2
+		if intensity > 550 {
+			intensity = 550
+		}
+		rng := p.Distance
+		if rng < 32 {
+			rng = 32
 		}
 		r.allPoints = append(r.allPoints, render3d.PointLight{
 			Position:  math3d.Vec3{X: p.Pos[0], Y: p.Pos[1], Z: p.Pos[2]},
-			Color:     parseHexRGB(p.Color, math3d.Vec3{X: 1, Y: 0.8, Z: 0.5}),
+			Color:     parseHexRGB(p.Color, math3d.Vec3{X: 1, Y: 0.76, Z: 0.42}),
 			Intensity: intensity,
-			Range:     p.Distance,
+			Range:     rng,
 		})
 	}
 
@@ -968,10 +983,12 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		sort.Slice(dists, func(i, j int) bool { return dists[i].dist < dists[j].dist })
 		n := min(len(dists), render3d.MaxPointLights)
 		rig.Point = make([]render3d.PointLight, n)
-		ptScale := clamp01((atmo.NightGlow - 0.14) / 0.86)
+		ptScale := clamp01(atmo.NightGlow / 1.25)
+		// Turn streetlamp point lights completely off in bright daytime; ramp on smoothly from dusk to night.
+		ptGain := ptScale * 1.35
 		for i := range n {
 			pt := r.allPoints[dists[i].idx]
-			pt.Intensity *= ptScale * 1.15
+			pt.Intensity *= ptGain
 			rig.Point[i] = pt
 		}
 	}
