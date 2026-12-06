@@ -230,6 +230,7 @@ type Renderer struct {
 	skyDome    *render3d.SkyDome
 	csm        *render3d.CascadedShadowMap
 	csmCfg     render3d.CSMConfig
+	msaa       *render3d.MSAATarget
 	post       *render3d.PostStack3D
 	drawLayout *gpu.BindGroupLayout
 	texLayout  *gpu.BindGroupLayout
@@ -316,19 +317,22 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("draw layout: %w", err)
 	}
 
-	// Offscreen HDR + Depth post-processing stack (half-res SSAO + soft atmospheric Bloom).
-	ssaoCfg := render3d.DefaultSSAOConfig()
-	ssaoCfg.Radius = 0.72
-	ssaoCfg.Bias = 0.04
-	ssaoCfg.Intensity = 0.62
-	ssaoCfg.Power = 1.35
-	ssaoCfg.SampleCount = 12
-	ssaoCfg.BlurRadius = 2
-	ssaoCfg.DepthThreshold = 0.22
-	ssaoCfg.HalfRes = true
-	ssaoCfg.Near = 1.0
-	ssaoCfg.Far = 6000.0
+	// Hardware 4x MSAA HDR render target eliminates sub-pixel geometric Moiré on The Stack
+	// and fine wooden slats/railings on Apple Silicon tile memory with minimal overhead.
+	r.msaa, err = render3d.NewMSAATarget(cx, dev, render3d.MSAATargetDesc{
+		Label:       "street.msaa4x",
+		Width:       1280,
+		Height:      820,
+		ColorFormat: gpu.FormatRGBA16Float,
+		DepthFormat: gpu.FormatDepth32Float,
+		SampleCount: render3d.AAMSAA4x.SampleCount(),
+		Retained:    true,
+	})
+	if err != nil {
+		return fmt.Errorf("msaa target: %w", err)
+	}
 
+	// Offscreen HDR Bloom post-processing stack fed by the 4x MSAA-resolved HDR texture.
 	bloomCfg := render3d.DefaultBloomConfig()
 	bloomCfg.Threshold = 0.86
 	bloomCfg.SoftKnee = 0.45
@@ -345,8 +349,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		DepthFormat:  gpu.FormatDepth32Float,
 		OutputFormat: dev.SurfaceFormat(),
 		Retained:     true,
-		EnableSSAO:   true,
-		SSAO:         ssaoCfg,
+		EnableSSAO:   false,
 		EnableBloom:  true,
 		Bloom:        bloomCfg,
 	})
@@ -374,8 +377,9 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	// Reusable procedural 3D sky dome & shared atmosphere uniform buffer.
 	r.skyDome, err = render3d.NewSkyDome(cx, dev, render3d.SkyDomeOptions{
 		Label:       "street.sky",
-		ColorFormat: r.post.ColorFormat(),
-		DepthFormat: r.post.DepthFormat(),
+		ColorFormat: r.msaa.ColorFormat(),
+		DepthFormat: r.msaa.DepthFormat(),
+		SampleCount: r.msaa.SampleCount(),
 		Retained:    true,
 	})
 	if err != nil {
@@ -452,8 +456,9 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	layouts[render3d.PBRDrawGroup] = r.drawLayout
 	layouts[baseColorGroup] = r.texLayout
 
-	sceneColorFmt := r.post.ColorFormat()
-	sceneDepthFmt := r.post.DepthFormat()
+	sceneColorFmt := r.msaa.ColorFormat()
+	sceneDepthFmt := r.msaa.DepthFormat()
+	sceneSamples := r.msaa.SampleCount()
 
 	r.pipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.lit_pbr",
@@ -461,6 +466,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Vertex:        gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
 		Fragment:      gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
 		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		SampleCount:   sceneSamples,
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
 			FrontFace: gpu.FrontCCW,
@@ -485,6 +491,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Vertex:        gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
 		Fragment:      gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
 		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		SampleCount:   sceneSamples,
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
 			FrontFace: gpu.FrontCCW,
@@ -509,6 +516,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Vertex:        gpu.ShaderStage{Module: alphaMod, EntryPoint: "vs_main"},
 		Fragment:      gpu.ShaderStage{Module: alphaMod, EntryPoint: "fs_alpha"},
 		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		SampleCount:   sceneSamples,
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
 			FrontFace: gpu.FrontCCW,
@@ -534,6 +542,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		Vertex:        gpu.ShaderStage{Module: blendMod, EntryPoint: "vs_main"},
 		Fragment:      gpu.ShaderStage{Module: blendMod, EntryPoint: "fs_blend"},
 		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		SampleCount:   sceneSamples,
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
 			FrontFace: gpu.FrontCCW,
@@ -874,7 +883,7 @@ func (r *Renderer) buildMergedShadowCells(cellSize float32) {
 
 // Draw renders CSM shadows, the 3D sky dome, visible street drawables, and PostStack3D (SSAO + Bloom).
 func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, exposure float32, fogEnabled, shadowsEnabled, postFXEnabled bool) {
-	if r.pipe == nil || !r.pipe.Valid() || frame == nil || r.post == nil || !r.post.Valid() {
+	if r.pipe == nil || !r.pipe.Valid() || frame == nil || r.post == nil || !r.post.Valid() || r.msaa == nil || !r.msaa.Valid() {
 		return
 	}
 	w, h := frame.Size()
@@ -883,12 +892,13 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	if w > 0 && h > 0 {
 		cam.SetViewport(float32(w), float32(h))
 		aspect = float32(w) / float32(h)
+		if uint32(w) != r.msaa.Width() || uint32(h) != r.msaa.Height() {
+			_ = r.msaa.Resize(uint32(w), uint32(h))
+		}
 		if uint32(w) != r.post.Width() || uint32(h) != r.post.Height() {
 			_ = r.post.Resize(r.dev, uint32(w), uint32(h))
 		}
 	}
-	_ = r.post.SetCamera(&cam)
-	_ = r.post.SetSSAO(postFXEnabled, render3d.SSAOConfig{})
 	_ = r.post.SetBloom(postFXEnabled, render3d.BloomConfig{})
 
 	r.camBuf.WriteCamera(&cam)
@@ -985,8 +995,12 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	}
 	t1 := time.Now()
 
-	// Render main 3D scene into PostStack3D's HDR color + Depth32Float target.
-	pass := r.post.BeginScenePass(frame, r.skyColor)
+	// Render main 3D scene into hardware 4x MSAA HDR target (auto-resolves to r.msaa.OutputTexture()).
+	msaaDesc, err := r.msaa.RenderPassDesc(r.skyColor, 1.0)
+	if err != nil {
+		return
+	}
+	pass := frame.BeginRenderPass(msaaDesc)
 	if pass == nil {
 		return
 	}
@@ -1083,9 +1097,9 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	pass.End()
 	t2 := time.Now()
 
-	// Run SSAO -> Bloom and write final image to the swapchain.
-	if err := r.post.ApplyScene(r.dev, frame, nil); err != nil {
-		fmt.Printf("post ApplyScene err: %v\n", err)
+	// Run Bloom on the 4x MSAA-resolved HDR color texture and write final image to the swapchain.
+	if err := r.post.Apply(r.dev, frame, r.msaa.OutputTexture(), nil, nil); err != nil {
+		fmt.Printf("post Apply err: %v\n", err)
 	}
 	t3 := time.Now()
 
