@@ -227,6 +227,14 @@ type occluderCell struct {
 	triCount int
 }
 
+type stackLightEntry struct {
+	draw         *render3d.PBRDrawBuffer
+	world        math3d.Mat4
+	baseMat      render3d.PBRMaterial
+	baseEmissive math3d.Vec3
+	matName      string
+}
+
 // Renderer manages NSGo render3d resources (CSM shadows, SkyDome, PostStack3D SSAO+Bloom, StaticShadowGrid)
 // and progressive GPU upload for the street scene.
 type Renderer struct {
@@ -259,6 +267,9 @@ type Renderer struct {
 	occ        *render3d.OcclusionBuffer
 	occluders  []occluderCell
 	visOcc     []render3d.Occluder
+	stackLights []stackLightEntry
+	stackLightsReady bool
+	lastStackLightHour float64
 
 	// Dirty tracking for static-scene CSM reuse when camera & sun are stationary.
 	shadowReady       bool
@@ -803,6 +814,29 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				fmt.Printf("NewPBRDrawBuffer %d err: %v\n", r.nextDrawable, err)
 				continue
 			}
+			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
+				matName := r.scene.Materials[up.materialID].Name
+				if isStackGroupedLight(matName) {
+					em := mat.Emissive
+					maxC := max(em.X, max(em.Y, em.Z))
+					if maxC > 1e-4 {
+						em = em.Scale(1.0 / maxC)
+					} else if strings.HasPrefix(matName, "Stack_Light_Daylight") {
+						em = math3d.Vec3{X: 0.90, Y: 0.95, Z: 1.0}
+					} else if strings.HasPrefix(matName, "Stack_Light_Warm") || strings.HasPrefix(matName, "Stack_Mall_Glow") {
+						em = math3d.Vec3{X: 1.0, Y: 0.90, Z: 0.72}
+					} else {
+						em = mat.BaseColor
+					}
+					r.stackLights = append(r.stackLights, stackLightEntry{
+						draw:         db,
+						world:        inst.World,
+						baseMat:      mat,
+						baseEmissive: em,
+						matName:      matName,
+					})
+				}
+			}
 			wmin, wmax := transformAABB(inst.World, up.localMin, up.localMax)
 			center := wmin.Add(wmax).Scale(0.5)
 			diag := wmax.Sub(wmin).Len()
@@ -833,8 +867,8 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 		r.uploadDone = true
 		r.buildMergedShadowCells(64.0)
 		occTris := r.buildOccluders(64.0)
-		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d occluder cells (%d tris), %d texs, %d meshes\n",
-			len(r.drawables), r.shadowGrid.CellCount(), len(r.occluders), occTris, len(r.gpuTexs), len(r.meshes))
+		fmt.Printf("Upload done: %d drawables, %d merged shadow cells, %d occluder cells (%d tris), %d Stack light circuits, %d texs, %d meshes\n",
+			len(r.drawables), r.shadowGrid.CellCount(), len(r.occluders), occTris, len(r.stackLights), len(r.gpuTexs), len(r.meshes))
 		return 1, true
 	}
 	return float64(cur) / float64(total), false
@@ -1109,6 +1143,40 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 
 	// Update shared 24h atmosphere & 3D sky dome uniform.
 	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled)
+
+	// Update The Stack's 64 grouped office/apartment/mall/garden lighting circuits when hour changes.
+	if r.uploadDone && len(r.stackLights) > 0 && (!r.stackLightsReady || math.Abs(r.lastStackLightHour-hour) > 1e-3) {
+		sunUpFactor := max(0.0, min(1.0, float64(atmo.SunDir.Y)*3.0+0.15))
+		nightGlow := float32(atmo.NightGlow)
+		for i := range r.stackLights {
+			sl := &r.stackLights[i]
+			intensity, ok := stackLampIntensity(sl.matName, hour, sunUpFactor)
+			if !ok {
+				continue
+			}
+			mat := sl.baseMat
+			if sl.matName == "Stack_Ceiling_Slab" {
+				// Keep unlit ceiling slabs dark at night so lit rooms stand out against dark floors.
+				scale := float32(0.18 + 0.82*sunUpFactor)
+				mat.BaseColor = sl.baseMat.BaseColor.Scale(scale)
+				mat.Emissive = math3d.Vec3{}
+			} else if intensity <= 0.001 || nightGlow <= 0.005 {
+				// Circuit is OFF: dark unlit ceiling fixture.
+				mat.BaseColor = sl.baseMat.BaseColor.Scale(0.16)
+				mat.Emissive = math3d.Vec3{}
+			} else {
+				// Compensate for shader's `* atmo.fog_color.w` (NightGlow) so each lit circuit hits exact Web intensity.
+				emScale := float32(intensity) / nightGlow
+				if emScale > 3.5 {
+					emScale = 3.5
+				}
+				mat.Emissive = sl.baseEmissive.Scale(emScale)
+			}
+			sl.draw.Write(r.dev, render3d.NewPBRDrawUniform(sl.world, mat))
+		}
+		r.stackLightsReady = true
+		r.lastStackLightHour = hour
+	}
 
 	// Render Cascaded Shadow Maps ONLY when camera, sun hour, or shadow toggle changed.
 	// Static caster matrices live in r.staticCasterBG (zero per-frame WriteBuffer calls).
