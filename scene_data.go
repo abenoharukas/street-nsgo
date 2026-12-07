@@ -91,10 +91,11 @@ type streetMesh struct {
 }
 
 type streetInstance struct {
-	MeshID   int
-	World    math3d.Mat4
-	WorldMin math3d.Vec3
-	WorldMax math3d.Vec3
+	MeshID     int
+	DetailTier uint8
+	World      math3d.Mat4
+	WorldMin   math3d.Vec3
+	WorldMax   math3d.Vec3
 }
 
 type streetScene struct {
@@ -149,13 +150,14 @@ type rawGLBDoc struct {
 	} `json:"scenes"`
 	Scene int `json:"scene"`
 	Nodes []struct {
-		Name        string     `json:"name"`
-		Mesh        *int       `json:"mesh"`
-		Children    []int      `json:"children"`
-		Matrix      []float32  `json:"matrix"`
-		Translation [3]float32 `json:"translation"`
-		Rotation    [4]float32 `json:"rotation"`
-		Scale       []float32  `json:"scale"`
+		Name        string          `json:"name"`
+		Mesh        *int            `json:"mesh"`
+		Children    []int           `json:"children"`
+		Matrix      []float32       `json:"matrix"`
+		Translation [3]float32      `json:"translation"`
+		Rotation    [4]float32      `json:"rotation"`
+		Scale       []float32       `json:"scale"`
+		Extras      json.RawMessage `json:"extras"`
 	} `json:"nodes"`
 	Meshes []struct {
 		Name       string `json:"name"`
@@ -704,13 +706,41 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		return math3d.TRS(t, q, s)
 	}
 
-	var walk func(ni int, parent math3d.Mat4)
-	walk = func(ni int, parent math3d.Mat4) {
+	parseNodeDetailTier := func(name string, extras json.RawMessage, inherited uint8) uint8 {
+		if len(extras) > 0 {
+			var ex struct {
+				LodTier *int `json:"lodTier"`
+			}
+			if json.Unmarshal(extras, &ex) == nil && ex.LodTier != nil {
+				if *ex.LodTier >= 2 {
+					return 2
+				}
+				if *ex.LodTier == 1 {
+					return 1
+				}
+				return 0
+			}
+		}
+		if strings.HasSuffix(name, "__t2") || strings.Contains(name, "__t2_") || strings.Contains(name, "__t2.") {
+			return 2
+		}
+		if strings.HasSuffix(name, "__t1") || strings.Contains(name, "__t1_") || strings.Contains(name, "__t1.") {
+			return 1
+		}
+		if strings.HasSuffix(name, "__t0") || strings.Contains(name, "__t0_") || strings.Contains(name, "__t0.") {
+			return 0
+		}
+		return inherited
+	}
+
+	var walk func(ni int, parent math3d.Mat4, inheritedTier uint8)
+	walk = func(ni int, parent math3d.Mat4, inheritedTier uint8) {
 		if ni < 0 || ni >= len(doc.Nodes) {
 			return
 		}
 		world := parent.Mul(nodeMatrix(ni))
 		n := doc.Nodes[ni]
+		tier := parseNodeDetailTier(n.Name, n.Extras, inheritedTier)
 		if n.Mesh != nil && *n.Mesh >= 0 && *n.Mesh < len(doc.Meshes) {
 			globalMeshID := meshBase + *n.Mesh
 			sm := out.Meshes[globalMeshID]
@@ -739,15 +769,16 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 					}
 				}
 				out.Instances = append(out.Instances, streetInstance{
-					MeshID:   globalMeshID,
-					World:    world,
-					WorldMin: wmin,
-					WorldMax: wmax,
+					MeshID:     globalMeshID,
+					DetailTier: tier,
+					World:      world,
+					WorldMin:   wmin,
+					WorldMax:   wmax,
 				})
 			}
 		}
 		for _, ch := range n.Children {
-			walk(ch, world)
+			walk(ch, world, tier)
 		}
 	}
 
@@ -757,7 +788,7 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 			scIdx = 0
 		}
 		for _, root := range doc.Scenes[scIdx].Nodes {
-			walk(root, rootTransform)
+			walk(root, rootTransform, 0)
 		}
 	}
 

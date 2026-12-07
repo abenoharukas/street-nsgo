@@ -828,6 +828,7 @@ type gpuDrawable struct {
 	skipSSRDepth bool
 	doubleSide   bool
 	blendKind    uint8
+	detailTier   uint8
 }
 
 func (d *gpuDrawable) drawBatch(pass *gpu.RenderPass, lastVB, lastIB **gpu.Buffer) {
@@ -1854,6 +1855,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 	type batchKey struct {
 		pipe    uint8
 		cat     uint8
+		tier    uint8
 		isTower bool
 		pair    texPairKey
 		gx, gz  int32
@@ -1939,6 +1941,10 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			continue
 		}
 		isTower := instIdx >= r.scene.TowerInstStart
+		instTier := inst.DetailTier
+		if isTower {
+			instTier = 0
+		}
 		nm4 := math3d.Mat4Identity()
 		if nm, ok := math3d.NormalMatrix(inst.World); ok {
 			nm4 = math3d.Mat4{
@@ -2021,7 +2027,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 				case catWetGround:
 					cellX, cellZ = 72.0, 128.0
 				default:
-					if pairTris[pair] <= 1200 {
+					if instTier == 0 && pairTris[pair] <= 1200 {
 						unsplit = true
 					}
 				}
@@ -2110,7 +2116,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 
 			if gx0 == gx1 && gz0 == gz1 {
 				curStamp++
-				key := batchKey{pipe: pipeKind, cat: cat, isTower: isTower, pair: pair, gx: gx0, gz: gz0}
+				key := batchKey{pipe: pipeKind, cat: cat, tier: instTier, isTower: isTower, pair: pair, gx: gx0, gz: gz0}
 				for t := range triCount {
 					var i0, i1, i2 uint32
 					if len(idx) > 0 {
@@ -2143,6 +2149,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					key := batchKey{
 						pipe:    pipeKind,
 						cat:     cat,
+						tier:    instTier,
 						isTower: isTower,
 						pair:    pair,
 						gx:      gx,
@@ -2185,6 +2192,9 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		}
 		if a.cat != b.cat {
 			return a.cat < b.cat
+		}
+		if a.tier != b.tier {
+			return a.tier < b.tier
 		}
 		return !a.isTower && b.isTower
 	})
@@ -2275,6 +2285,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 				skipSSRDepth: k.cat == catWetGround && !k.isTower,
 				doubleSide:   k.pipe == pipeDouble,
 				blendKind:    blendKind,
+				detailTier:   k.tier,
 			})
 		}
 		pagePending = pagePending[:0]
@@ -2312,6 +2323,26 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 	r.visCacheReady = false
 }
 
+func aabbDistSq(p, bmin, bmax math3d.Vec3) float32 {
+	var dx, dy, dz float32
+	if p.X < bmin.X {
+		dx = bmin.X - p.X
+	} else if p.X > bmax.X {
+		dx = p.X - bmax.X
+	}
+	if p.Y < bmin.Y {
+		dy = bmin.Y - p.Y
+	} else if p.Y > bmax.Y {
+		dy = p.Y - bmax.Y
+	}
+	if p.Z < bmin.Z {
+		dz = bmin.Z - p.Z
+	} else if p.Z > bmax.Z {
+		dz = p.Z - bmax.Z
+	}
+	return dx*dx + dy*dy + dz*dz
+}
+
 // materialCastsShadow filters out dense offline-RT foliage/flowers, flat ground/road planes,
 // and tiny vehicle sub-meshes that add >21M triangles to shadow cascades without meaningful shadow contribution.
 func materialCastsShadow(nameLower string) bool {
@@ -2337,8 +2368,11 @@ func (r *Renderer) buildMergedShadowCells(cellSize float32) {
 	}
 	const minShadowCrossSq = 0.04 // >= 0.10 m² (~32cm×64cm): keeps structural walls/roofs/awnings, skips fine trim
 	sources := make([]render3d.StaticShadowSource, 0, len(r.scene.Instances))
-	for _, inst := range r.scene.Instances {
+	for instIdx, inst := range r.scene.Instances {
 		if inst.MeshID < 0 || inst.MeshID >= len(r.scene.Meshes) {
+			continue
+		}
+		if instIdx < r.scene.TowerInstStart && inst.DetailTier >= 2 {
 			continue
 		}
 		sm := r.scene.Meshes[inst.MeshID]
@@ -2600,8 +2634,11 @@ func (r *Renderer) buildOccluders(cellSize float32) int {
 	accum := make(map[occKey]*occAccum, 128)
 	totalTris := 0
 
-	for _, inst := range r.scene.Instances {
+	for instIdx, inst := range r.scene.Instances {
 		if inst.MeshID < 0 || inst.MeshID >= len(r.scene.Meshes) {
+			continue
+		}
+		if instIdx < r.scene.TowerInstStart && inst.DetailTier >= 2 {
 			continue
 		}
 		sm := r.scene.Meshes[inst.MeshID]
@@ -2915,6 +2952,14 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				d := &r.drawables[i]
 				if !aabbInFrustum(frustum, d.worldMin, d.worldMax) {
 					continue
+				}
+				if !d.isTower {
+					if d.detailTier >= 2 && aabbDistSq(eye, d.worldMin, d.worldMax) > 95.0*95.0 {
+						continue
+					}
+					if d.detailTier == 1 && aabbDistSq(eye, d.worldMin, d.worldMax) > 220.0*220.0 {
+						continue
+					}
 				}
 				if d.isFlower && !d.isTower {
 					if d.center.Sub(eye).LenSq() > 75.0*75.0 {
