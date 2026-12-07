@@ -1,2 +1,4 @@
 .nsgo/
+.codegraph/
 .DS_Store
+/street-nsgo
