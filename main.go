@@ -645,8 +645,8 @@ func Root(cx *core.Scope) core.Node {
 				if !done {
 					statusSig.Set(fmt.Sprintf("Uploading GPU assets: %.0f%%", prog*100))
 				} else {
-					statusSig.Set(fmt.Sprintf("Ready · %d drawables · Stack %d + Street %d 3D lights",
-						len(renderer.drawables), renderer.stackSys.ActiveCount(), renderer.streetSys.ActiveCount()))
+					statusSig.Set(fmt.Sprintf("Ready · %d batches · Stack %d + Street %d 3D lights",
+						renderer.megaBatch.DrawCount(), renderer.stackSys.ActiveCount(), renderer.streetSys.ActiveCount()))
 				}
 			}
 

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nsgo-dev/game/pkg/gltf"
 	"github.com/nsgo-dev/game/pkg/math3d"
 	"github.com/nsgo-dev/game/pkg/render3d"
 )
@@ -145,78 +145,6 @@ func srgbToLinear(c float32) float32 {
 	return float32(math.Pow(float64((c+0.055)/1.055), 2.4))
 }
 
-type rawGLBDoc struct {
-	Scenes []struct {
-		Nodes []int `json:"nodes"`
-	} `json:"scenes"`
-	Scene int `json:"scene"`
-	Nodes []struct {
-		Name        string          `json:"name"`
-		Mesh        *int            `json:"mesh"`
-		Children    []int           `json:"children"`
-		Matrix      []float32       `json:"matrix"`
-		Translation [3]float32      `json:"translation"`
-		Rotation    [4]float32      `json:"rotation"`
-		Scale       []float32       `json:"scale"`
-		Extras      json.RawMessage `json:"extras"`
-	} `json:"nodes"`
-	Meshes []struct {
-		Name       string `json:"name"`
-		Primitives []struct {
-			Attributes map[string]int `json:"attributes"`
-			Indices    *int           `json:"indices"`
-			Material   *int           `json:"material"`
-			Mode       *int           `json:"mode"`
-		} `json:"primitives"`
-	} `json:"meshes"`
-	Materials []struct {
-		Name                 string   `json:"name"`
-		DoubleSided          bool     `json:"doubleSided"`
-		AlphaMode            string   `json:"alphaMode"`
-		AlphaCutoff          *float32 `json:"alphaCutoff"`
-		PBRMetallicRoughness *struct {
-			BaseColorFactor  []float32 `json:"baseColorFactor"`
-			MetallicFactor   *float32  `json:"metallicFactor"`
-			RoughnessFactor  *float32  `json:"roughnessFactor"`
-			BaseColorTexture *struct {
-				Index int `json:"index"`
-			} `json:"baseColorTexture"`
-			MetallicRoughnessTexture *struct {
-				Index int `json:"index"`
-			} `json:"metallicRoughnessTexture"`
-		} `json:"pbrMetallicRoughness"`
-		NormalTexture *struct {
-			Index int      `json:"index"`
-			Scale *float32 `json:"scale"`
-		} `json:"normalTexture"`
-		EmissiveFactor  []float32 `json:"emissiveFactor"`
-		EmissiveTexture *struct {
-			Index int `json:"index"`
-		} `json:"emissiveTexture"`
-		Extensions map[string]json.RawMessage `json:"extensions"`
-	} `json:"materials"`
-	Textures []struct {
-		Source *int `json:"source"`
-	} `json:"textures"`
-	Images []struct {
-		BufferView *int   `json:"bufferView"`
-		MimeType   string `json:"mimeType"`
-	} `json:"images"`
-	BufferViews []struct {
-		Buffer     int `json:"buffer"`
-		ByteOffset int `json:"byteOffset"`
-		ByteLength int `json:"byteLength"`
-		ByteStride int `json:"byteStride"`
-	} `json:"bufferViews"`
-	Accessors []struct {
-		BufferView    *int   `json:"bufferView"`
-		ByteOffset    int    `json:"byteOffset"`
-		ComponentType int    `json:"componentType"`
-		Count         int    `json:"count"`
-		Type          string `json:"type"`
-	} `json:"accessors"`
-}
-
 func loadStreetGLB(glbPath, towerGLBPath, jsonPath string) (*streetScene, error) {
 	cfg, err := loadSceneConfig(jsonPath)
 	if err != nil {
@@ -250,40 +178,14 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 	if err != nil {
 		return fmt.Errorf("read glb: %w", err)
 	}
-	if len(data) < 20 {
-		return fmt.Errorf("glb too short")
+	doc, err := gltf.LoadWithOptions(data, nil, gltf.LoadOptions{
+		MaxDecodedBytes: 4 << 30,
+	})
+	if err != nil {
+		return fmt.Errorf("gltf load: %w", err)
 	}
-	if binary.LittleEndian.Uint32(data[0:4]) != 0x46546C67 {
-		return fmt.Errorf("invalid glb magic")
-	}
-
-	totalLen := int(binary.LittleEndian.Uint32(data[8:12]))
-	if totalLen > len(data) {
-		totalLen = len(data)
-	}
-	var jsonChunk, binChunk []byte
-	off := 12
-	for off+8 <= totalLen {
-		clen := int(binary.LittleEndian.Uint32(data[off : off+4]))
-		ctype := binary.LittleEndian.Uint32(data[off+4 : off+8])
-		off += 8
-		if off+clen > totalLen {
-			break
-		}
-		if ctype == 0x4E4F534A && jsonChunk == nil {
-			jsonChunk = data[off : off+clen]
-		} else if ctype == 0x004E4942 && binChunk == nil {
-			binChunk = data[off : off+clen]
-		}
-		off += clen
-	}
-	if jsonChunk == nil {
-		return fmt.Errorf("missing JSON chunk")
-	}
-
-	var doc rawGLBDoc
-	if err := json.Unmarshal(jsonChunk, &doc); err != nil {
-		return fmt.Errorf("parse glb json: %w", err)
+	if err := doc.ComputeWorldMatrices(); err != nil {
+		return fmt.Errorf("gltf compute world matrices: %w", err)
 	}
 
 	imgBase := len(out.Images)
@@ -294,12 +196,9 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 	out.Materials = append(out.Materials, make([]streetMaterial, len(doc.Materials))...)
 	out.Meshes = append(out.Meshes, make([]streetMesh, len(doc.Meshes))...)
 
-	// Decode embedded PNG/JPEG images in parallel.
+	// Decode embedded PNG/JPEG images in parallel using gltf.Document.ImageBytes.
 	if len(doc.Images) > 0 {
-		workers := runtime.NumCPU()
-		if workers > 8 {
-			workers = 8
-		}
+		workers := min(runtime.NumCPU(), 8)
 		var imgMu sync.Mutex
 		nextImg := 0
 		var imgWG sync.WaitGroup
@@ -315,19 +214,11 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 					if i >= len(doc.Images) {
 						return
 					}
-					img := doc.Images[i]
-					if img.BufferView == nil {
+					rawImg, err := doc.ImageBytes(i)
+					if err != nil || len(rawImg) == 0 {
 						continue
 					}
-					bvIdx := *img.BufferView
-					if bvIdx < 0 || bvIdx >= len(doc.BufferViews) {
-						continue
-					}
-					bv := doc.BufferViews[bvIdx]
-					if bv.ByteOffset+bv.ByteLength > len(binChunk) {
-						continue
-					}
-					decoded, _, err := image.Decode(bytes.NewReader(binChunk[bv.ByteOffset : bv.ByteOffset+bv.ByteLength]))
+					decoded, _, err := image.Decode(bytes.NewReader(rawImg))
 					if err == nil {
 						out.Images[imgBase+i] = decoded
 					}
@@ -337,120 +228,75 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		imgWG.Wait()
 	}
 
-	// Parse materials.
+	resolveTexImg := func(ref *gltf.TextureRef) int {
+		if ref == nil || ref.TextureIndex < 0 || ref.TextureIndex >= len(doc.Textures) {
+			return -1
+		}
+		src := doc.Textures[ref.TextureIndex].ImageIndex()
+		if src < 0 || src >= len(doc.Images) || out.Images[imgBase+src] == nil {
+			return -1
+		}
+		return imgBase + src
+	}
+
+	// Map gltf.Document.Materials to streetMaterial.
 	for i, m := range doc.Materials {
-		cutoff := float32(0.5)
-		if m.AlphaCutoff != nil {
-			cutoff = *m.AlphaCutoff
+		cutoff := m.AlphaCutoff
+		if cutoff <= 0 {
+			cutoff = 0.5
+		}
+		alphaMode := string(m.AlphaMode)
+		if alphaMode == "" {
+			alphaMode = string(gltf.AlphaOpaque)
 		}
 		mat := streetMaterial{
 			Name: m.Name,
 			PBR: render3d.PBRMaterial{
-				BaseColor: math3d.Vec3{X: 1, Y: 1, Z: 1},
-				Alpha:     1,
-				Metallic:  0,
-				Roughness: 0.7,
+				BaseColor: math3d.Vec3{X: m.BaseColorFactor.X, Y: m.BaseColorFactor.Y, Z: m.BaseColorFactor.Z},
+				Alpha:     m.BaseColorFactor.W,
+				Metallic:  m.MetallicFactor,
+				Roughness: m.RoughnessFactor,
 			},
-			BaseTexIdx:     -1,
-			EmissiveTexIdx: -1,
-			NormalTexIdx:   -1,
-			MRTexIdx:       -1,
+			BaseTexIdx:     resolveTexImg(m.BaseColorTexture),
+			EmissiveTexIdx: resolveTexImg(m.EmissiveTexture),
+			NormalTexIdx:   resolveTexImg(m.NormalTexture),
+			MRTexIdx:       resolveTexImg(m.MetallicRoughnessTexture),
 			NormalScale:    1.0,
-			AlphaMode:      m.AlphaMode,
+			AlphaMode:      alphaMode,
 			AlphaCutoff:    cutoff,
 			DoubleSide:     m.DoubleSided,
 		}
-		if p := m.PBRMetallicRoughness; p != nil {
-			if len(p.BaseColorFactor) >= 3 {
-				mat.PBR.BaseColor = math3d.Vec3{X: p.BaseColorFactor[0], Y: p.BaseColorFactor[1], Z: p.BaseColorFactor[2]}
-			}
-			if len(p.BaseColorFactor) >= 4 {
-				mat.PBR.Alpha = p.BaseColorFactor[3]
-			}
-			if p.MetallicFactor != nil {
-				mat.PBR.Metallic = *p.MetallicFactor
-			}
-			if p.RoughnessFactor != nil {
-				mat.PBR.Roughness = *p.RoughnessFactor
-			}
-			if p.BaseColorTexture != nil && p.BaseColorTexture.Index >= 0 && p.BaseColorTexture.Index < len(doc.Textures) {
-				if src := doc.Textures[p.BaseColorTexture.Index].Source; src != nil && *src >= 0 && *src < len(doc.Images) {
-					if out.Images[imgBase+*src] != nil {
-						mat.BaseTexIdx = imgBase + *src
-					}
-				}
-			}
-			if p.MetallicRoughnessTexture != nil && p.MetallicRoughnessTexture.Index >= 0 && p.MetallicRoughnessTexture.Index < len(doc.Textures) {
-				if src := doc.Textures[p.MetallicRoughnessTexture.Index].Source; src != nil && *src >= 0 && *src < len(doc.Images) {
-					if out.Images[imgBase+*src] != nil {
-						idx := imgBase + *src
-						mat.MRTexIdx = idx
-						out.ImageIsLinear[idx] = true
-					}
-				}
+		if mat.MRTexIdx >= 0 {
+			out.ImageIsLinear[mat.MRTexIdx] = true
+		}
+		if mat.NormalTexIdx >= 0 {
+			out.ImageIsLinear[mat.NormalTexIdx] = true
+			if m.NormalTexture != nil && m.NormalTexture.Scale > 0 {
+				mat.NormalScale = m.NormalTexture.Scale
 			}
 		}
-		if m.NormalTexture != nil && m.NormalTexture.Index >= 0 && m.NormalTexture.Index < len(doc.Textures) {
-			if m.NormalTexture.Scale != nil {
-				mat.NormalScale = *m.NormalTexture.Scale
-			}
-			if src := doc.Textures[m.NormalTexture.Index].Source; src != nil && *src >= 0 && *src < len(doc.Images) {
-				if out.Images[imgBase+*src] != nil {
-					idx := imgBase + *src
-					mat.NormalTexIdx = idx
-					out.ImageIsLinear[idx] = true
-				}
-			}
+
+		strength, err := m.EmissiveStrength()
+		if err != nil || strength <= 0 {
+			strength = 1.0
 		}
-		if m.EmissiveTexture != nil && m.EmissiveTexture.Index >= 0 && m.EmissiveTexture.Index < len(doc.Textures) {
-			if src := doc.Textures[m.EmissiveTexture.Index].Source; src != nil && *src >= 0 && *src < len(doc.Images) {
-				if out.Images[imgBase+*src] != nil {
-					mat.EmissiveTexIdx = imgBase + *src
-				}
-			}
+		// playground_street_rt.glb bakes emissive in physical nits (up to 5800 nits) for ThreeRT;
+		// compress and hard-cap emissive strength so no billboard or window ever blows out to chalky white.
+		if strength > 1.0 {
+			strength = 0.45 + float32(math.Log1p(float64(strength-1.0)))*0.11
 		}
-		if len(m.EmissiveFactor) >= 3 {
-			strength := float32(1.0)
-			if rawExt, ok := m.Extensions["KHR_materials_emissive_strength"]; ok {
-				var es struct {
-					EmissiveStrength float32 `json:"emissiveStrength"`
-				}
-				if json.Unmarshal(rawExt, &es) == nil && es.EmissiveStrength > 0 {
-					strength = es.EmissiveStrength
-				}
-			}
-			// playground_street_rt.glb bakes emissive in physical nits (up to 5800 nits) for ThreeRT;
-			// compress and hard-cap emissive strength so no billboard or window ever blows out to chalky white.
-			if strength > 1.0 {
-				strength = 0.45 + float32(math.Log1p(float64(strength-1.0)))*0.11
-			}
-			if strength > 1.05 {
-				strength = 1.05
-			}
-			mat.PBR.Emissive = math3d.Vec3{
-				X: m.EmissiveFactor[0] * strength,
-				Y: m.EmissiveFactor[1] * strength,
-				Z: m.EmissiveFactor[2] * strength,
-			}
+		if strength > 1.05 {
+			strength = 1.05
 		}
+		mat.PBR.Emissive = m.EmissiveFactor.Scale(strength)
+
 		// Honor KHR_materials_transmission on architectural/vehicle glass (e.g. shop_glass, car_glass)
 		// so 1F storefronts reveal their real 3D furnished & lit interiors behind translucent tinted glass.
-		if rawTrans, ok := m.Extensions["KHR_materials_transmission"]; ok {
-			var tr struct {
-				TransmissionFactor float32 `json:"transmissionFactor"`
-			}
+		if m.Transmission != nil && m.Transmission.Factor > 0.35 {
 			nameLower := strings.ToLower(m.Name)
-			isGlass := strings.Contains(nameLower, "glass") || strings.Contains(nameLower, "lens")
-			if isGlass && json.Unmarshal(rawTrans, &tr) == nil && tr.TransmissionFactor > 0.35 {
-				mat.AlphaMode = "BLEND"
-				alpha := 1.0 - tr.TransmissionFactor*0.84
-				if alpha < 0.14 {
-					alpha = 0.14
-				}
-				if alpha > 0.45 {
-					alpha = 0.45
-				}
-				mat.PBR.Alpha = alpha
+			if strings.Contains(nameLower, "glass") || strings.Contains(nameLower, "lens") {
+				mat.AlphaMode = string(gltf.AlphaBlend)
+				mat.PBR.Alpha = min(max(1.0-m.Transmission.Factor*0.84, 0.14), 0.45)
 				if mat.PBR.Roughness > 0.12 {
 					mat.PBR.Roughness = 0.08
 				}
@@ -467,140 +313,17 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		out.Materials[matBase+i] = mat
 	}
 
-	readVec3 := func(accIdx int) []math3d.Vec3 {
-		if accIdx < 0 || accIdx >= len(doc.Accessors) {
-			return nil
-		}
-		acc := doc.Accessors[accIdx]
-		if acc.BufferView == nil || acc.ComponentType != 5126 || acc.Type != "VEC3" {
-			return nil
-		}
-		bv := doc.BufferViews[*acc.BufferView]
-		stride := bv.ByteStride
-		if stride == 0 {
-			stride = 12
-		}
-		base := bv.ByteOffset + acc.ByteOffset
-		res := make([]math3d.Vec3, acc.Count)
-		for i := range acc.Count {
-			p := base + i*stride
-			if p+12 > len(binChunk) {
-				break
-			}
-			res[i] = math3d.Vec3{
-				X: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p : p+4])),
-				Y: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p+4 : p+8])),
-				Z: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p+8 : p+12])),
-			}
-		}
-		return res
-	}
-
-	readVec2 := func(accIdx int) []math3d.Vec2 {
-		if accIdx < 0 || accIdx >= len(doc.Accessors) {
-			return nil
-		}
-		acc := doc.Accessors[accIdx]
-		if acc.BufferView == nil || acc.ComponentType != 5126 || acc.Type != "VEC2" {
-			return nil
-		}
-		bv := doc.BufferViews[*acc.BufferView]
-		stride := bv.ByteStride
-		if stride == 0 {
-			stride = 8
-		}
-		base := bv.ByteOffset + acc.ByteOffset
-		res := make([]math3d.Vec2, acc.Count)
-		for i := range acc.Count {
-			p := base + i*stride
-			if p+8 > len(binChunk) {
-				break
-			}
-			res[i] = math3d.Vec2{
-				X: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p : p+4])),
-				Y: math.Float32frombits(binary.LittleEndian.Uint32(binChunk[p+4 : p+8])),
-			}
-		}
-		return res
-	}
-
-	readIndices := func(accIdx int) []uint32 {
-		if accIdx < 0 || accIdx >= len(doc.Accessors) {
-			return nil
-		}
-		acc := doc.Accessors[accIdx]
-		if acc.BufferView == nil {
-			return nil
-		}
-		bv := doc.BufferViews[*acc.BufferView]
-		base := bv.ByteOffset + acc.ByteOffset
-		res := make([]uint32, acc.Count)
-		switch acc.ComponentType {
-		case 5121: // UNSIGNED_BYTE
-			stride := bv.ByteStride
-			if stride == 0 {
-				stride = 1
-			}
-			for i := range acc.Count {
-				p := base + i*stride
-				if p < len(binChunk) {
-					res[i] = uint32(binChunk[p])
-				}
-			}
-		case 5123: // UNSIGNED_SHORT
-			stride := bv.ByteStride
-			if stride == 0 {
-				stride = 2
-			}
-			for i := range acc.Count {
-				p := base + i*stride
-				if p+2 <= len(binChunk) {
-					res[i] = uint32(binary.LittleEndian.Uint16(binChunk[p : p+2]))
-				}
-			}
-		case 5125: // UNSIGNED_INT
-			stride := bv.ByteStride
-			if stride == 0 {
-				stride = 4
-			}
-			for i := range acc.Count {
-				p := base + i*stride
-				if p+4 <= len(binChunk) {
-					res[i] = binary.LittleEndian.Uint32(binChunk[p : p+4])
-				}
-			}
-		}
-		return res
-	}
-
-	// Build meshes.
-	for mi, rm := range doc.Meshes {
+	// Build meshes from decoded gltf.Document.Meshes.
+	for mi, gm := range doc.Meshes {
 		var sm streetMesh
-		for _, rp := range rm.Primitives {
-			if rp.Mode != nil && *rp.Mode != 4 {
+		for _, gp := range gm.Primitives {
+			if gp.Mode != gltf.ModeTriangles || len(gp.Positions) < 3 {
 				continue
 			}
-			posAcc, ok := rp.Attributes["POSITION"]
-			if !ok {
-				continue
-			}
-			pos := readVec3(posAcc)
-			if len(pos) == 0 {
-				continue
-			}
-			var nrm []math3d.Vec3
-			if nAcc, ok := rp.Attributes["NORMAL"]; ok {
-				nrm = readVec3(nAcc)
-			}
-			var uv []math3d.Vec2
-			if tAcc, ok := rp.Attributes["TEXCOORD_0"]; ok {
-				uv = readVec2(tAcc)
-			}
-			var idx []uint32
-			if rp.Indices != nil {
-				idx = readIndices(*rp.Indices)
-			}
-			// Drop primitives whose vertex/index count isn't valid triangles.
+			pos := gp.Positions
+			nrm := gp.Normals
+			uv := gp.TexCoords0
+			idx := gp.Indices
 			if len(idx) > 0 && len(idx)%3 != 0 {
 				continue
 			}
@@ -608,36 +331,23 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 				continue
 			}
 
-			lmin := pos[0]
-			lmax := pos[0]
-			for _, p := range pos[1:] {
-				if p.X < lmin.X {
-					lmin.X = p.X
-				}
-				if p.Y < lmin.Y {
-					lmin.Y = p.Y
-				}
-				if p.Z < lmin.Z {
-					lmin.Z = p.Z
-				}
-				if p.X > lmax.X {
-					lmax.X = p.X
-				}
-				if p.Y > lmax.Y {
-					lmax.Y = p.Y
-				}
-				if p.Z > lmax.Z {
-					lmax.Z = p.Z
+			lmin, lmax := gp.Bounds.Min, gp.Bounds.Max
+			if lmax.X < lmin.X || lmax.Y < lmin.Y || lmax.Z < lmin.Z {
+				lmin, lmax = pos[0], pos[0]
+				for _, p := range pos[1:] {
+					lmin = math3d.Vec3{X: min(lmin.X, p.X), Y: min(lmin.Y, p.Y), Z: min(lmin.Z, p.Z)}
+					lmax = math3d.Vec3{X: max(lmax.X, p.X), Y: max(lmax.Y, p.Y), Z: max(lmax.Z, p.Z)}
 				}
 			}
+
 			matID := -1
 			matLower := ""
-			if rp.Material != nil && *rp.Material >= 0 && *rp.Material < len(doc.Materials) {
-				matID = matBase + *rp.Material
-				matLower = strings.ToLower(doc.Materials[*rp.Material].Name)
+			if gp.Material >= 0 && gp.Material < len(doc.Materials) {
+				matID = matBase + gp.Material
+				matLower = strings.ToLower(doc.Materials[gp.Material].Name)
 			}
 			// Drop sub-centimeter offline-Cycles CAD micro-triangles on high-poly vehicles & blossoms.
-			if meshBase == 0 && len(pos) >= 3 {
+			if meshBase == 0 {
 				minCrossSq := float32(0)
 				if strings.Contains(matLower, "kei_car") || strings.Contains(matLower, "car_") {
 					minCrossSq = 2.5e-5
@@ -645,11 +355,9 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 					minCrossSq = 9.0e-6
 				}
 				if minCrossSq > 0 {
-					var triCount int
+					triCount := len(pos) / 3
 					if len(idx) > 0 {
 						triCount = len(idx) / 3
-					} else {
-						triCount = len(pos) / 3
 					}
 					kept := make([]uint32, 0, triCount*3)
 					for t := range triCount {
@@ -688,26 +396,6 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		out.Meshes[meshBase+mi] = sm
 	}
 
-	// Traverse scene graph to collect mesh instances with world matrices.
-	nodeMatrix := func(ni int) math3d.Mat4 {
-		n := doc.Nodes[ni]
-		if len(n.Matrix) == 16 {
-			var m math3d.Mat4
-			copy(m[:], n.Matrix)
-			return m
-		}
-		t := math3d.Vec3{X: n.Translation[0], Y: n.Translation[1], Z: n.Translation[2]}
-		q := math3d.Quat{X: n.Rotation[0], Y: n.Rotation[1], Z: n.Rotation[2], W: n.Rotation[3]}
-		if q.X == 0 && q.Y == 0 && q.Z == 0 && q.W == 0 {
-			q = math3d.QuatIdentity()
-		}
-		s := math3d.Vec3{X: 1, Y: 1, Z: 1}
-		if len(n.Scale) == 3 {
-			s = math3d.Vec3{X: n.Scale[0], Y: n.Scale[1], Z: n.Scale[2]}
-		}
-		return math3d.TRS(t, q, s)
-	}
-
 	parseNodeDetailTier := func(name string, extras json.RawMessage, inherited uint8) uint8 {
 		if len(extras) > 0 {
 			var ex struct {
@@ -735,40 +423,24 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		return inherited
 	}
 
-	var walk func(ni int, parent math3d.Mat4, inheritedTier uint8)
-	walk = func(ni int, parent math3d.Mat4, inheritedTier uint8) {
+	var walk func(ni int, inheritedTier uint8)
+	walk = func(ni int, inheritedTier uint8) {
 		if ni < 0 || ni >= len(doc.Nodes) {
 			return
 		}
-		world := parent.Mul(nodeMatrix(ni))
 		n := doc.Nodes[ni]
+		world := rootTransform.Mul(n.WorldMatrix)
 		tier := parseNodeDetailTier(n.Name, n.Extras, inheritedTier)
-		if n.Mesh != nil && *n.Mesh >= 0 && *n.Mesh < len(doc.Meshes) {
-			globalMeshID := meshBase + *n.Mesh
+		if n.Mesh >= 0 && n.Mesh < len(doc.Meshes) {
+			globalMeshID := meshBase + n.Mesh
 			sm := out.Meshes[globalMeshID]
 			if len(sm.Primitives) > 0 {
 				wmin := math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32}
 				wmax := math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32}
 				for _, p := range sm.Primitives {
 					pmin, pmax := transformAABB(world, p.LocalMin, p.LocalMax)
-					if pmin.X < wmin.X {
-						wmin.X = pmin.X
-					}
-					if pmin.Y < wmin.Y {
-						wmin.Y = pmin.Y
-					}
-					if pmin.Z < wmin.Z {
-						wmin.Z = pmin.Z
-					}
-					if pmax.X > wmax.X {
-						wmax.X = pmax.X
-					}
-					if pmax.Y > wmax.Y {
-						wmax.Y = pmax.Y
-					}
-					if pmax.Z > wmax.Z {
-						wmax.Z = pmax.Z
-					}
+					wmin = math3d.Vec3{X: min(wmin.X, pmin.X), Y: min(wmin.Y, pmin.Y), Z: min(wmin.Z, pmin.Z)}
+					wmax = math3d.Vec3{X: max(wmax.X, pmax.X), Y: max(wmax.Y, pmax.Y), Z: max(wmax.Z, pmax.Z)}
 				}
 				out.Instances = append(out.Instances, streetInstance{
 					MeshID:     globalMeshID,
@@ -780,7 +452,7 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 			}
 		}
 		for _, ch := range n.Children {
-			walk(ch, world, tier)
+			walk(ch, tier)
 		}
 	}
 
@@ -789,8 +461,8 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		if scIdx < 0 || scIdx >= len(doc.Scenes) {
 			scIdx = 0
 		}
-		for _, root := range doc.Scenes[scIdx].Nodes {
-			walk(root, rootTransform, 0)
+		for _, root := range doc.Scenes[scIdx].Roots {
+			walk(root, 0)
 		}
 	}
 
