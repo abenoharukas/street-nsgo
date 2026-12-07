@@ -33,6 +33,8 @@ struct PBRDrawUniform {
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
+@group(3) @binding(9) var normal_tex: texture_2d<f32>;
+@group(3) @binding(10) var mr_tex: texture_2d<f32>;
 ` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
@@ -67,54 +69,74 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 		discard;
 	}
 	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
+	let norm_sample = textureSample(normal_tex, base_samp, in.uv).rgb;
+	let mr_sample = textureSample(mr_tex, base_samp, in.uv);
+
 	let base_color = pbr_draw.base_color.rgb * texel.rgb;
+	let mat_metal = clamp(pbr_draw.pbr_params.x * mr_sample.b, 0.0, 1.0);
+	let mat_rough = clamp(pbr_draw.pbr_params.y * mr_sample.g, 0.04, 1.0);
+
 	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
 	let dist = length(to_eye);
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
+
+	let geom_n = normalize(in.world_normal);
+	let mapped_n = eval_cotangent_normal(
+		geom_n,
+		dpdx(in.world_pos),
+		dpdy(in.world_pos),
+		dpdx(in.uv),
+		dpdy(in.uv),
+		norm_sample,
+		0.48,
+	);
+
+	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, base_color, mat_rough, mat_metal, dist);
+	let eff_base = dw.base;
+	let eff_normal = dw.normal;
+	let eff_rough = dw.roughness;
+	let eff_metal = dw.metallic;
+
 	let shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
 	let stack_occ = eval_stack_interior_occlusion(in.world_pos, in.world_normal);
 	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
 	let eff_shadow = mix(shadow_vis, 1.0, night_t * 0.85);
-
-	let wet_info = eval_wet_pavement(in.world_pos, normalize(in.world_normal));
-	let eff_normal = wet_info.xyz;
-	let wet_f = wet_info.w;
-	let eff_base = base_color * mix(1.0, 0.42, wet_f);
-	let wet_r = mix(0.20, 0.055, wet_f);
-	let eff_rough = mix(pbr_draw.pbr_params.y, min(pbr_draw.pbr_params.y, wet_r), wet_f);
-	let ibl_rough = mix(pbr_draw.pbr_params.y, max(pbr_draw.pbr_params.y * 0.68, 0.38), wet_f);
+	let ibl_rough = mix(eff_rough, max(eff_rough, 0.28), dw.damp * 0.65);
 
 	let direct_lit = shade_pbr_shadowed(
 		in.world_pos,
 		eff_normal,
 		view_dir,
 		eff_base,
-		pbr_draw.pbr_params.x,
+		eff_metal,
 		eff_rough,
 		eff_shadow * stack_occ,
 	);
-	let ibl_lit = eval_hemisphere_ibl(
+	let ibl_raw = eval_hemisphere_ibl(
 		eff_normal,
 		view_dir,
 		eff_base,
-		pbr_draw.pbr_params.x,
+		eff_metal,
 		ibl_rough,
 	) * mix(stack_occ, 1.0, 0.16);
+	let ibl_luma = dot(ibl_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let ibl_lit = mix(ibl_raw, vec3<f32>(ibl_luma * 0.96, ibl_luma * 0.98, ibl_luma * 1.04), dw.damp * 0.55);
 	let stack_lit = eval_stack_lights(
 		in.world_pos,
-		in.world_normal,
+		mapped_n,
 		view_dir,
-		base_color,
-		pbr_draw.pbr_params.x,
-		pbr_draw.pbr_params.y,
+		eff_base,
+		eff_metal,
+		eff_rough,
 	);
 	let street_lit = eval_street_lights(
 		in.world_pos,
-		in.world_normal,
+		eff_normal,
 		view_dir,
-		base_color,
-		pbr_draw.pbr_params.x,
-		pbr_draw.pbr_params.y,
+		eff_base,
+		eff_metal,
+		eff_rough,
+		dw.damp,
 		dist,
 	);
 	let corridor_gi = eval_street_corridor_gi(
@@ -122,9 +144,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 		eff_normal,
 		view_dir,
 		eff_base,
-		pbr_draw.pbr_params.x,
+		eff_metal,
 		dist,
-		wet_f,
 	);
 
 	// Apply soft highlight roll-off only to self-emissive sign/window textures so signage text
@@ -177,6 +198,7 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
+		0.0,
 		dist,
 	) * 0.65;
 
@@ -303,6 +325,264 @@ fn fs_lantern(in: VertexOut) -> @location(0) vec4<f32> {
 }
 `
 
+// streetSSRDepthWGSL renders a fast half-resolution position-only scene depth buffer for wet-road SSR.
+var streetSSRDepthWGSL = render3d.CameraWGSL + `
+struct PBRDrawUniform {
+	model: mat4x4<f32>,
+	normal_matrix: mat4x4<f32>,
+	base_color: vec4<f32>,
+	pbr_params: vec4<f32>,
+	emissive: vec4<f32>,
+	visibility: vec4<u32>,
+}
+@group(2) @binding(0) var<uniform> pbr_draw: PBRDrawUniform;
+
+struct DepthVertexIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_ssr_depth(in: DepthVertexIn) -> @builtin(position) vec4<f32> {
+	return camera.view_proj * (pbr_draw.model * vec4<f32>(in.pos, 1.0));
+}
+`
+
+// streetWetSSRShaderWGSL renders real 3D Screen-Space Reflections over wet roads/sidewalks/plazas,
+// combining GLB herringbone granite paver normalMaps + playground-street.ts DRENCHED_WET_LAYER puddles & ripples.
+var streetWetSSRShaderWGSL = render3d.CameraWGSL + `
+struct PBRDrawUniform {
+	model: mat4x4<f32>,
+	normal_matrix: mat4x4<f32>,
+	base_color: vec4<f32>,
+	pbr_params: vec4<f32>,
+	emissive: vec4<f32>,
+	visibility: vec4<u32>,
+}
+
+@group(1) @binding(0) var ssr_scene_tex: texture_2d<f32>;
+@group(1) @binding(1) var ssr_depth_tex: texture_depth_2d;
+@group(1) @binding(2) var ssr_linear_samp: sampler;
+@group(1) @binding(3) var ssr_point_samp: sampler;
+
+@group(2) @binding(0) var<uniform> pbr_draw: PBRDrawUniform;
+
+@group(3) @binding(0) var base_tex: texture_2d<f32>;
+@group(3) @binding(1) var base_samp: sampler;
+@group(3) @binding(3) var emissive_tex: texture_2d<f32>;
+@group(3) @binding(9) var normal_tex: texture_2d<f32>;
+@group(3) @binding(10) var mr_tex: texture_2d<f32>;
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + `
+struct WetVertexIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+struct WetVertexOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+	@location(1) world_normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_wet_coat(in: WetVertexIn) -> WetVertexOut {
+	var out: WetVertexOut;
+	let world = pbr_draw.model * vec4<f32>(in.pos, 1.0);
+	out.clip = camera.view_proj * world;
+	out.world_pos = world.xyz;
+	out.world_normal = (pbr_draw.normal_matrix * vec4<f32>(in.normal, 0.0)).xyz;
+	out.uv = in.uv;
+	return out;
+}
+
+fn wet_srgb_encode(x: vec3<f32>) -> vec3<f32> {
+	let c = clamp(x, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+	let lo = c * 12.92;
+	let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+	return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn ssr_linear_z(d: f32) -> f32 {
+	// PerspectiveProjection(near=1.0, far=6000.0) in [0, 1] NDC depth.
+	return 6000.0 / max(6000.0 - d * 5999.0, 0.001);
+}
+
+// 16-tap smooth anisotropic GGX kernel so wet stone pavement blurs & stretches reflections
+// vertically with zero stipple noise while puddles stay crisper.
+fn sample_ssr_aniso(uv: vec2<f32>, rough: f32, hit_t: f32, jitter: f32) -> vec3<f32> {
+	let dist_f = clamp(0.35 + hit_t * 0.025, 0.35, 1.65);
+	let rx = min(rough * dist_f * 0.068, 0.015);
+	let ry = min(rough * dist_f * 0.25, 0.052);
+	let lo = vec2<f32>(0.002, 0.002);
+	let hi = vec2<f32>(0.998, 0.998);
+	let base_ang = jitter * 1.5707963;
+
+	var acc = vec3<f32>(0.0, 0.0, 0.0);
+	var wsum: f32 = 0.0;
+	for (var i: i32 = 0; i < 16; i = i + 1) {
+		let fi = f32(i);
+		let r = sqrt((fi + 0.5) / 16.0);
+		let theta = fi * 2.3999632 + base_ang;
+		let offset = vec2<f32>(cos(theta) * r * rx, sin(theta) * r * ry);
+		let suv = clamp(uv + offset, lo, hi);
+		let w = 1.20 - 0.65 * r;
+		let c = textureSampleLevel(ssr_scene_tex, ssr_linear_samp, suv, 0.0).rgb;
+		let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+		let hdr_c = c * (1.0 + smoothstep(0.60, 1.12, luma) * 1.25);
+		acc = acc + hdr_c * w;
+		wsum = wsum + w;
+	}
+	return acc / max(wsum, 0.001);
+}
+
+@fragment
+fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
+	let geom_n = normalize(in.world_normal);
+	if (geom_n.y < 0.92) {
+		discard;
+	}
+	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
+	let dist = length(to_eye);
+	if (dist > 340.0) {
+		discard;
+	}
+	let norm_sample = textureSample(normal_tex, base_samp, in.uv).rgb;
+	let mr_sample = textureSample(mr_tex, base_samp, in.uv);
+	let dp1 = dpdx(in.world_pos);
+	let dp2 = dpdy(in.world_pos);
+	let duv1 = dpdx(in.uv);
+	let duv2 = dpdy(in.uv);
+
+	let mapped_n = eval_cotangent_normal(geom_n, dp1, dp2, duv1, duv2, norm_sample, 0.48);
+	let mat_rough = clamp(pbr_draw.pbr_params.y * mr_sample.g, 0.04, 1.0);
+	let mat_metal = clamp(pbr_draw.pbr_params.x * mr_sample.b, 0.0, 1.0);
+
+	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, vec3<f32>(0.5), mat_rough, mat_metal, dist);
+	if (dw.damp <= 0.02) {
+		discard;
+	}
+	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
+
+	let wet_n = dw.normal;
+	var refl = reflect(-view_dir, wet_n);
+	let n_dot_r = dot(refl, geom_n);
+	if (n_dot_r < 0.025) {
+		refl = normalize(refl + geom_n * (0.025 - n_dot_r));
+	}
+
+	// Interleaved gradient noise per pixel eliminates raymarch banding across 4x MSAA samples.
+	let ign = fract(52.9829189 * fract(dot(in.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
+
+	let ray_orig = in.world_pos + geom_n * (0.08 + dist * 0.002);
+	var step_len: f32 = 0.28;
+	var prev_t: f32 = 0.05;
+	var t: f32 = step_len * (0.55 + 0.45 * ign);
+
+	var hit = false;
+	var hit_uv = vec2<f32>(0.5, 0.5);
+	var hit_t: f32 = 40.0;
+	var last_in_uv = vec2<f32>(0.5, 0.2);
+	var had_in_uv = false;
+
+	for (var i: i32 = 0; i < 36; i = i + 1) {
+		if (t > 440.0) {
+			break;
+		}
+		let spos = ray_orig + refl * t;
+		let clip = camera.view_proj * vec4<f32>(spos, 1.0);
+		if (clip.w <= 1.02) {
+			break;
+		}
+		let ndc = clip.xyz / clip.w;
+		let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+		if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+			break;
+		}
+		last_in_uv = suv;
+		had_in_uv = true;
+
+		let sd = textureSampleLevel(ssr_depth_tex, ssr_point_samp, suv, 0);
+		if (sd < 0.9999 && ndc.z >= sd) {
+			let scene_z = ssr_linear_z(sd);
+			let diff = clip.w - scene_z;
+			let tol = max(7.5, step_len * 2.8);
+			if (diff >= -0.20 && diff <= tol) {
+				var lo = prev_t;
+				var hi = t;
+				var best_uv = suv;
+				var best_t = t;
+				for (var b: i32 = 0; b < 5; b = b + 1) {
+					let mid = 0.5 * (lo + hi);
+					let mpos = ray_orig + refl * mid;
+					let mclip = camera.view_proj * vec4<f32>(mpos, 1.0);
+					if (mclip.w <= 1.02) {
+						lo = mid;
+						continue;
+					}
+					let mndc = mclip.xyz / mclip.w;
+					let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+					if (muv.x < 0.0 || muv.x > 1.0 || muv.y < 0.0 || muv.y > 1.0) {
+						hi = mid;
+						continue;
+					}
+					let msd = textureSampleLevel(ssr_depth_tex, ssr_point_samp, muv, 0);
+					if (msd < 0.9999 && mndc.z >= msd) {
+						hi = mid;
+						best_uv = muv;
+						best_t = mid;
+					} else {
+						lo = mid;
+					}
+				}
+				hit = true;
+				hit_uv = best_uv;
+				hit_t = best_t;
+				break;
+			}
+		}
+		prev_t = t;
+		t = t + step_len;
+		step_len = step_len * 1.125;
+	}
+
+	// Analytic twilight sky fallback matching SkyDome's exact tone curve for off-screen rays.
+	let sky_dir = normalize(vec3<f32>(refl.x, max(refl.y + 0.08, 0.03), refl.z));
+	let raw_sky = sample_sky_dir(sky_dir);
+	let sky_luma = dot(raw_sky, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let muted_sky = mix(raw_sky, vec3<f32>(sky_luma * 0.98, sky_luma * 1.00, sky_luma * 1.04), 0.55);
+	let sky_srgb = wet_srgb_encode(aces_tonemap(muted_sky * atmo.params.z * 0.72));
+
+	var refl_col = sky_srgb;
+	if (hit) {
+		let ssr_col = sample_ssr_aniso(hit_uv, dw.roughness, hit_t, ign);
+		let ex = smoothstep(0.0, 0.03, hit_uv.x) * (1.0 - smoothstep(0.97, 1.0, hit_uv.x));
+		let ey = smoothstep(0.0, 0.06, hit_uv.y) * (1.0 - smoothstep(0.96, 1.0, hit_uv.y));
+		let edge_w = ex * ey;
+		refl_col = mix(sky_srgb * 0.35, ssr_col, edge_w);
+	} else if (had_in_uv) {
+		let ex = smoothstep(0.0, 0.05, last_in_uv.x) * (1.0 - smoothstep(0.95, 1.0, last_in_uv.x));
+		let ey = smoothstep(0.0, 0.08, last_in_uv.y) * (1.0 - smoothstep(0.94, 1.0, last_in_uv.y));
+		let far_col = sample_ssr_aniso(last_in_uv, dw.roughness, 95.0, ign);
+		refl_col = mix(sky_srgb * 0.65, far_col, ex * ey);
+	}
+
+	let dist_atten = 1.0 - smoothstep(220.0, 340.0, dist);
+	let ndotv = clamp(dot(wet_n, view_dir), 0.001, 1.0);
+	let omv = 1.0 - ndotv;
+	let omv4 = omv * omv * omv * omv;
+	// Thin dielectric water-film Fresnel: keeps granite stone paver texture visible in foreground
+	// while bright blurred lantern/lamp/window reflections gleam on top, rising to glossy sheen in distance.
+	let refl_luma = dot(refl_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let bright_lift = smoothstep(0.42, 1.20, refl_luma) * 0.28;
+	let base_fres = mix(0.072, 0.58, omv4) * mix(0.58, 0.96, dw.puddle);
+	let coat_fres = (base_fres + bright_lift * mix(0.60, 1.0, dw.puddle)) * dw.damp * dist_atten;
+	return vec4<f32>(min(refl_col, vec3<f32>(1.40, 1.40, 1.40)), clamp(coat_fres, 0.0, 0.76));
+}
+`
+
 type uploadedPrimitive struct {
 	mesh       *render3d.GPUMesh
 	materialID int
@@ -319,28 +599,32 @@ const (
 )
 
 type gpuDrawable struct {
-	mesh       *render3d.GPUMesh
-	texGroup   *gpu.BindGroup
-	draw       *render3d.PBRDrawBuffer
-	world      math3d.Mat4
-	worldMin   math3d.Vec3
-	worldMax   math3d.Vec3
-	center     math3d.Vec3
-	radius     float32
-	diagSize   float32
-	triCount   int
-	castShadow bool
-	isFoliage  bool
-	isEmissive bool
-	isLantern  bool
-	isTower    bool
-	doubleSide bool
-	blendKind  uint8
+	mesh         *render3d.GPUMesh
+	texGroup     *gpu.BindGroup
+	draw         *render3d.PBRDrawBuffer
+	world        math3d.Mat4
+	worldMin     math3d.Vec3
+	worldMax     math3d.Vec3
+	center       math3d.Vec3
+	radius       float32
+	diagSize     float32
+	triCount     int
+	castShadow   bool
+	isFoliage    bool
+	isEmissive   bool
+	isLantern    bool
+	isTower      bool
+	isWetGround  bool
+	skipSSRDepth bool
+	doubleSide   bool
+	blendKind    uint8
 }
 
 type texPairKey struct {
 	base int
 	em   int
+	norm int
+	mr   int
 }
 
 type occluderCell struct {
@@ -365,24 +649,40 @@ type Renderer struct {
 	cx  *core.Scope
 	dev *gpu.Device
 
-	camBuf      *render3d.CameraBuffer
-	lights      *render3d.GPULightBuffer
-	skyDome     *SkyDome
-	csm         *render3d.CascadedShadowMap
-	csmCfg      render3d.CSMConfig
-	msaa        *render3d.MSAATarget
-	post        *render3d.PostStack3D
-	drawLayout  *gpu.BindGroupLayout
-	texLayout   *gpu.BindGroupLayout
-	pipe        *gpu.Pipeline
-	pipeDouble  *gpu.Pipeline
-	lanternPipe *gpu.Pipeline
-	alphaPipe   *gpu.Pipeline
-	blendPipe   *gpu.Pipeline
+	camBuf       *render3d.CameraBuffer
+	lights       *render3d.GPULightBuffer
+	skyDome      *SkyDome
+	csm          *render3d.CascadedShadowMap
+	csmCfg       render3d.CSMConfig
+	msaa         *render3d.MSAATarget
+	post         *render3d.PostStack3D
+	drawLayout   *gpu.BindGroupLayout
+	texLayout    *gpu.BindGroupLayout
+	pipe         *gpu.Pipeline
+	pipeDouble   *gpu.Pipeline
+	lanternPipe  *gpu.Pipeline
+	alphaPipe    *gpu.Pipeline
+	blendPipe    *gpu.Pipeline
+	ssrDepthPipe *gpu.Pipeline
+	wetCoatPipe  *gpu.Pipeline
 
-	sampler  *render3d.GPUSampler
-	whiteTex *render3d.GPUTexture
-	whiteBG  *gpu.BindGroup
+	sampler        *render3d.GPUSampler
+	whiteTex       *render3d.GPUTexture
+	whiteLinearTex *render3d.GPUTexture
+	flatNormTex    *render3d.GPUTexture
+	whiteBG        *gpu.BindGroup
+
+	ssrLayout      *gpu.BindGroupLayout
+	ssrLinearSamp  *gpu.Sampler
+	ssrPointSamp   *gpu.Sampler
+	ssrSceneSnapRT *gpu.RenderTarget
+	ssrDepthRT     *gpu.RenderTarget
+	ssrBG          *gpu.BindGroup
+	ssrW           uint32
+	ssrH           uint32
+	ssrDepthReady  bool
+	lastSSRPos     math3d.Vec3
+	lastSSRFwd     math3d.Vec3
 
 	gpuTexs             []*render3d.GPUTexture
 	pairBGs             map[texPairKey]*gpu.BindGroup
@@ -483,6 +783,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		ColorFormat: gpu.FormatRGBA16Float,
 		DepthFormat: gpu.FormatDepth32Float,
 		SampleCount: render3d.AAMSAA4x.SampleCount(),
+		KeepDepth:   true,
 		Retained:    true,
 	})
 	if err != nil {
@@ -565,6 +866,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 6, Visibility: gpu.StageFragment, Type: gpu.BindingComparisonSampler},
 			{Binding: 7, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
 			{Binding: 8, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
+			{Binding: 9, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 10, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
 		},
 		Retained: true,
 	})
@@ -590,6 +893,24 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("white texture: %w", err)
 	}
+	r.whiteLinearTex, err = render3d.UploadTexture(cx, dev, white, render3d.TextureUpload{
+		Label:    "street.white_linear",
+		SRGB:     false,
+		Retained: true,
+	})
+	if err != nil {
+		return fmt.Errorf("white linear texture: %w", err)
+	}
+	flatNorm := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	flatNorm.SetNRGBA(0, 0, color.NRGBA{R: 128, G: 128, B: 255, A: 255})
+	r.flatNormTex, err = render3d.UploadTexture(cx, dev, flatNorm, render3d.TextureUpload{
+		Label:    "street.flat_normal",
+		SRGB:     false,
+		Retained: true,
+	})
+	if err != nil {
+		return fmt.Errorf("flat normal texture: %w", err)
+	}
 	r.whiteBG, err = dev.CreateBindGroupDesc(cx, gpu.BindGroupDesc{
 		Label:  "street.white_bg",
 		Layout: r.texLayout,
@@ -603,10 +924,48 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 6, Sampler: r.csm.Sampler()},
 			{Binding: 7, Buffer: r.stackSys.Buffer(), Size: StackLightUniformSize},
 			{Binding: 8, Buffer: r.streetSys.Buffer(), Size: StreetLightUniformSize},
+			{Binding: 9, Texture: r.flatNormTex.Texture()},
+			{Binding: 10, Texture: r.whiteLinearTex.Texture()},
 		},
 	})
 	if err != nil {
 		return fmt.Errorf("white bind group: %w", err)
+	}
+
+	r.ssrLayout, err = dev.CreateBindGroupLayoutDesc(cx, gpu.BindGroupLayoutDesc{
+		Label: "street.ssr_layout",
+		Entries: []gpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 1, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 2, Visibility: gpu.StageFragment, Type: gpu.BindingSampler},
+			{Binding: 3, Visibility: gpu.StageFragment, Type: gpu.BindingSampler},
+		},
+		Retained: true,
+	})
+	if err != nil {
+		return fmt.Errorf("ssr layout: %w", err)
+	}
+	r.ssrLinearSamp, err = dev.CreateSampler(cx, gpu.SamplerDesc{
+		Label:     "street.ssr_linear",
+		MinFilter: gpu.FilterLinear,
+		MagFilter: gpu.FilterLinear,
+		AddressU:  gpu.AddressClampToEdge,
+		AddressV:  gpu.AddressClampToEdge,
+		Retained:  true,
+	})
+	if err != nil {
+		return fmt.Errorf("ssr linear sampler: %w", err)
+	}
+	r.ssrPointSamp, err = dev.CreateSampler(cx, gpu.SamplerDesc{
+		Label:     "street.ssr_point",
+		MinFilter: gpu.FilterNearest,
+		MagFilter: gpu.FilterNearest,
+		AddressU:  gpu.AddressClampToEdge,
+		AddressV:  gpu.AddressClampToEdge,
+		Retained:  true,
+	})
+	if err != nil {
+		return fmt.Errorf("ssr point sampler: %w", err)
 	}
 
 	mod, err := gpu.CompileWGSL(streetShaderWGSL)
@@ -762,6 +1121,61 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("create blend pipeline: %w", err)
 	}
+
+	ssrDepthMod, err := gpu.CompileWGSL(streetSSRDepthWGSL)
+	if err != nil {
+		return fmt.Errorf("compile ssr depth wgsl: %w", err)
+	}
+	r.ssrDepthPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.ssr_depth",
+		Layouts:       []*gpu.BindGroupLayout{r.camBuf.Layout(), r.lights.Layout(), r.drawLayout},
+		Vertex:        gpu.ShaderStage{Module: ssrDepthMod, EntryPoint: "vs_ssr_depth"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       gpu.FormatDepth32Float,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create ssr depth pipeline: %w", err)
+	}
+
+	wetCoatMod, err := gpu.CompileWGSL(streetWetSSRShaderWGSL)
+	if err != nil {
+		return fmt.Errorf("compile wet coat wgsl: %w", err)
+	}
+	r.wetCoatPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.wet_ssr_coat",
+		Layouts:       []*gpu.BindGroupLayout{r.camBuf.Layout(), r.ssrLayout, r.drawLayout, r.texLayout},
+		Vertex:        gpu.ShaderStage{Module: wetCoatMod, EntryPoint: "vs_wet_coat"},
+		Fragment:      gpu.ShaderStage{Module: wetCoatMod, EntryPoint: "fs_wet_ssr_coat"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.MeshVertexLayout()},
+		SampleCount:   sceneSamples,
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       sceneDepthFmt,
+			DepthWrite:   false,
+			DepthCompare: gpu.CompareLessEqual,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    sceneColorFmt,
+			Blend:     gpu.BlendAlpha(),
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create wet coat pipeline: %w", err)
+	}
 	r.skyColor = core.RGB(0x1e2b42)
 	return nil
 }
@@ -856,9 +1270,10 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	for r.nextTex < len(r.scene.Images) && ops < budget {
 		img := r.scene.Images[r.nextTex]
 		if img != nil {
+			isLinear := r.nextTex < len(r.scene.ImageIsLinear) && r.scene.ImageIsLinear[r.nextTex]
 			tex, err := render3d.UploadTexture(r.cx, r.dev, img, render3d.TextureUpload{
 				Label:    fmt.Sprintf("street.tex.%d", r.nextTex),
-				SRGB:     true,
+				SRGB:     !isLinear,
 				Mipmaps:  true,
 				Retained: true,
 			})
@@ -887,22 +1302,23 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			tg := r.whiteBG
 			if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
 				mat := r.scene.Materials[p.MaterialID]
-				key := texPairKey{base: mat.BaseTexIdx, em: mat.EmissiveTexIdx}
-				if key.base >= 0 || key.em >= 0 {
+				key := texPairKey{base: mat.BaseTexIdx, em: mat.EmissiveTexIdx, norm: mat.NormalTexIdx, mr: mat.MRTexIdx}
+				if key.base >= 0 || key.em >= 0 || key.norm >= 0 || key.mr >= 0 {
 					if bg, ok := r.pairBGs[key]; ok {
 						tg = bg
 					} else {
-						ensureTex := func(idx int) *gpu.Texture {
+						ensureTex := func(idx int, fallback *gpu.Texture) *gpu.Texture {
 							if idx < 0 || idx >= len(r.gpuTexs) {
-								return r.whiteTex.Texture()
+								return fallback
 							}
 							if r.gpuTexs[idx] != nil && r.gpuTexs[idx].Texture().Valid() {
 								return r.gpuTexs[idx].Texture()
 							}
 							if idx < len(r.scene.Images) && r.scene.Images[idx] != nil {
+								isLin := idx < len(r.scene.ImageIsLinear) && r.scene.ImageIsLinear[idx]
 								if tex, err := render3d.UploadTexture(r.cx, r.dev, r.scene.Images[idx], render3d.TextureUpload{
 									Label:    fmt.Sprintf("street.tex.%d", idx),
-									SRGB:     true,
+									SRGB:     !isLin,
 									Mipmaps:  true,
 									Retained: true,
 								}); err == nil {
@@ -910,12 +1326,14 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 									return tex.Texture()
 								}
 							}
-							return r.whiteTex.Texture()
+							return fallback
 						}
-						baseT := ensureTex(key.base)
-						emT := ensureTex(key.em)
+						baseT := ensureTex(key.base, r.whiteTex.Texture())
+						emT := ensureTex(key.em, r.whiteTex.Texture())
+						normT := ensureTex(key.norm, r.flatNormTex.Texture())
+						mrT := ensureTex(key.mr, r.whiteLinearTex.Texture())
 						if bg, err := r.dev.CreateBindGroupDesc(r.cx, gpu.BindGroupDesc{
-							Label:  fmt.Sprintf("street.pair_%d_%d", key.base, key.em),
+							Label:  fmt.Sprintf("street.pair_%d_%d_%d_%d", key.base, key.em, key.norm, key.mr),
 							Layout: r.texLayout,
 							Entries: []gpu.BindGroupEntry{
 								{Binding: 0, Texture: baseT},
@@ -927,6 +1345,8 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 								{Binding: 6, Sampler: r.csm.Sampler()},
 								{Binding: 7, Buffer: r.stackSys.Buffer(), Size: StackLightUniformSize},
 								{Binding: 8, Buffer: r.streetSys.Buffer(), Size: StreetLightUniformSize},
+								{Binding: 9, Texture: normT},
+								{Binding: 10, Texture: mrT},
 							},
 						}); err != nil {
 							fmt.Printf("CreateBindGroupDesc pair_%d_%d err: %v\n", key.base, key.em, err)
@@ -969,6 +1389,8 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			isFoliage := false
 			isEmissive := false
 			isLantern := false
+			isWetGround := false
+			skipSSRDepth := false
 			doubleSide := false
 			if up.materialID >= 0 && up.materialID < len(r.scene.Materials) {
 				sm := r.scene.Materials[up.materialID]
@@ -992,6 +1414,15 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 				isLantern = blendKind == blendOpaque && (strings.Contains(nameLower, "lantern") || strings.Contains(nameLower, "chochin"))
 				isEmissive = sm.PBR.Emissive.LenSq() > 0.01 || sm.EmissiveTexIdx >= 0 || isLantern ||
 					strings.Contains(nameLower, "shop3d") || strings.Contains(nameLower, "lamp")
+				if blendKind == blendOpaque && !strings.Contains(nameLower, "grass") && !strings.Contains(nameLower, "lawn") {
+					for _, kw := range []string{"promenade_paver", "road", "lane", "asphalt", "sidewalk", "plaza", "lot_pad"} {
+						if strings.Contains(nameLower, kw) {
+							isWetGround = true
+							skipSSRDepth = true
+							break
+						}
+					}
+				}
 			}
 			db, err := render3d.NewPBRDrawBuffer(r.cx, r.dev, r.drawLayout, render3d.NewPBRDrawUniform(inst.World, mat), true)
 			if err != nil {
@@ -1019,23 +1450,25 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 			diag := wmax.Sub(wmin).Len()
 			isTower := r.nextDrawable >= r.scene.TowerInstStart
 			r.drawables = append(r.drawables, gpuDrawable{
-				mesh:       up.mesh,
-				texGroup:   up.texGroup,
-				draw:       db,
-				world:      inst.World,
-				worldMin:   wmin,
-				worldMax:   wmax,
-				center:     center,
-				radius:     diag * 0.5,
-				diagSize:   diag,
-				triCount:   up.triCount,
-				castShadow: castShadow,
-				isFoliage:  isFoliage,
-				isEmissive: isEmissive,
-				isLantern:  isLantern,
-				isTower:    isTower,
-				doubleSide: doubleSide,
-				blendKind:  blendKind,
+				mesh:         up.mesh,
+				texGroup:     up.texGroup,
+				draw:         db,
+				world:        inst.World,
+				worldMin:     wmin,
+				worldMax:     wmax,
+				center:       center,
+				radius:       diag * 0.5,
+				diagSize:     diag,
+				triCount:     up.triCount,
+				castShadow:   castShadow,
+				isFoliage:    isFoliage,
+				isEmissive:   isEmissive,
+				isLantern:    isLantern,
+				isTower:      isTower,
+				isWetGround:  isWetGround,
+				skipSSRDepth: skipSSRDepth && !isTower,
+				doubleSide:   doubleSide,
+				blendKind:    blendKind,
 			})
 		}
 		r.nextDrawable++
@@ -1411,28 +1844,19 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	}
 	t1 := time.Now()
 
-	// Render main 3D scene into hardware 4x MSAA HDR target (auto-resolves to r.msaa.OutputTexture()).
-	msaaDesc, err := r.msaa.RenderPassDesc(r.skyColor, 1.0)
-	if err != nil {
-		return
-	}
-	pass := frame.BeginRenderPass(msaaDesc)
-	if pass == nil {
-		return
-	}
-
-	r.skyDome.Draw(pass)
+	// Frustum + Hi-Z visibility classification up front so both SSR depth and main MSAA pass share exact lists.
+	var opaqueList []int
+	var doubleList []int
+	var lanternList []int
+	var alphaList []int
+	var additiveList []int
+	var wetGroundList []int
 
 	if r.uploadDone && len(r.drawables) > 0 {
-		pass.SetPipeline(r.pipe)
-		pass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
-		r.lights.Bind(pass)
-
 		frustum := cam.Frustum()
 		viewProj := cam.ViewProj()
 		eye := cam.Pos
 
-		// Build conservative Hi-Z occlusion pyramid from visible nearby structural wall cells.
 		tOcc0 := time.Now()
 		occActive := false
 		if r.occ != nil && len(r.occluders) > 0 {
@@ -1455,21 +1879,13 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 		}
 
-		drawn := 0
-		mainTris := 0
 		occCulled := 0
 		occCulledTris := 0
-		var doubleList []int
-		var lanternList []int
-		var alphaList []int
-		var additiveList []int
 		for i := range r.drawables {
 			d := &r.drawables[i]
 			if !aabbInFrustum(frustum, d.worldMin, d.worldMax) {
 				continue
 			}
-			// Distance-based LOD culling for dense street foliage/flowers and tiny sub-pixel props,
-			// while keeping The Stack's sky-garden trees and facade/interior fixtures visible from Shotengai.
 			if d.isFoliage && !d.isTower {
 				if d.center.Sub(eye).LenSq() > 140.0*140.0 {
 					continue
@@ -1483,6 +1899,9 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				occCulled++
 				occCulledTris += d.triCount
 				continue
+			}
+			if d.isWetGround && !d.isTower {
+				wetGroundList = append(wetGroundList, i)
 			}
 			switch d.blendKind {
 			case blendAlpha:
@@ -1500,11 +1919,87 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				doubleList = append(doubleList, i)
 				continue
 			}
-			pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
-			pass.SetBindGroup(baseColorGroup, d.texGroup)
-			d.mesh.Draw(pass)
-			drawn++
-			mainTris += d.triCount
+			opaqueList = append(opaqueList, i)
+		}
+		r.lastOccCulled = occCulled
+		r.lastOccCulledTris = occCulledTris
+		r.lastOccMs = float64(time.Since(tOcc0).Microseconds()) / 1000.0
+	}
+
+	ssrActive := false
+	if rainEnabled && r.uploadDone && len(wetGroundList) > 0 && r.msaa.ResolveTexture() != nil && w > 0 && h > 0 {
+		if r.ensureSSRTargets(uint32(w), uint32(h)) {
+			ssrActive = true
+			view := cam.ViewMatrix()
+			camFwd := math3d.Vec3{X: -view[2], Y: -view[6], Z: -view[10]}.Norm()
+			camMoved := !r.ssrDepthReady ||
+				cam.Pos.Sub(r.lastSSRPos).LenSq() > 0.01 ||
+				camFwd.Sub(r.lastSSRFwd).LenSq() > 1e-5
+			if camMoved && r.ssrDepthPipe != nil && r.ssrDepthPipe.Valid() {
+				dp := frame.BeginRenderPass(gpu.RenderPassDesc{
+					Label: "street.ssr_depth_pass",
+					DepthStencil: &gpu.DepthStencilAttachment{
+						Texture:      r.ssrDepthRT.Depth,
+						DepthLoadOp:  gpu.LoadClear,
+						DepthStoreOp: gpu.StoreStore,
+						ClearDepth:   1.0,
+					},
+				})
+				if dp != nil {
+					dp.SetPipeline(r.ssrDepthPipe)
+					dp.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+					r.lights.Bind(dp)
+					for _, list := range [][]int{opaqueList, doubleList, lanternList} {
+						for _, idx := range list {
+							d := &r.drawables[idx]
+							if d.skipSSRDepth {
+								continue
+							}
+							dp.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
+							d.mesh.Draw(dp)
+						}
+					}
+					dp.End()
+					r.ssrDepthReady = true
+					r.lastSSRPos = cam.Pos
+					r.lastSSRFwd = camFwd
+				}
+			}
+		}
+	}
+
+	// Render main 3D scene into hardware 4x MSAA HDR target.
+	// When ssrActive is true, Pass 1 keeps MSAA Color + Depth and resolves a clean scene snapshot into r.ssrSceneSnapRT.Color.
+	msaaDesc, err := r.msaa.RenderPassDesc(r.skyColor, 1.0)
+	if err != nil {
+		return
+	}
+	if ssrActive {
+		msaaDesc.ColorAttachments[0].StoreOp = gpu.StoreStore
+		msaaDesc.ColorAttachments[0].ResolveTarget = r.ssrSceneSnapRT.Color
+	}
+	pass := frame.BeginRenderPass(msaaDesc)
+	if pass == nil {
+		return
+	}
+
+	r.skyDome.Draw(pass)
+
+	if r.uploadDone && len(r.drawables) > 0 {
+		drawn := 0
+		mainTris := 0
+		if len(opaqueList) > 0 {
+			pass.SetPipeline(r.pipe)
+			pass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+			r.lights.Bind(pass)
+			for _, idx := range opaqueList {
+				d := &r.drawables[idx]
+				pass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
+				pass.SetBindGroup(baseColorGroup, d.texGroup)
+				d.mesh.Draw(pass)
+				drawn++
+				mainTris += d.triCount
+			}
 		}
 		if len(doubleList) > 0 && r.pipeDouble != nil && r.pipeDouble.Valid() {
 			pass.SetPipeline(r.pipeDouble)
@@ -1561,16 +2056,45 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		r.lastDrawn = drawn
 		r.lastTotal = len(r.drawables)
 		r.lastMainTris = mainTris
-		r.lastOccCulled = occCulled
-		r.lastOccCulledTris = occCulledTris
-		r.lastOccMs = float64(time.Since(tOcc0).Microseconds()) / 1000.0
 	}
 
-	if rainEnabled {
+	if rainEnabled && !ssrActive {
 		r.skyDome.DrawRain(pass)
 	}
 
 	pass.End()
+
+	// Pass 2 (Rain only): composite real 3D Screen-Space Reflections onto wet pavers/roads + rain streaks,
+	// depth-tested against the exact 4x MSAA scene depth buffer and hardware-resolved into r.msaa.OutputTexture().
+	if ssrActive && r.wetCoatPipe != nil && r.wetCoatPipe.Valid() && r.ssrBG != nil {
+		coatPass := frame.BeginRenderPass(gpu.RenderPassDesc{
+			Label: "street.wet_ssr_coat_pass",
+			ColorAttachments: []gpu.ColorAttachment{{
+				Texture:       r.msaa.ColorTexture(),
+				ResolveTarget: r.msaa.OutputTexture(),
+				LoadOp:        gpu.LoadLoad,
+				StoreOp:       gpu.StoreDiscard,
+			}},
+			DepthStencil: &gpu.DepthStencilAttachment{
+				Texture:      r.msaa.DepthTexture(),
+				DepthLoadOp:  gpu.LoadLoad,
+				DepthStoreOp: gpu.StoreDiscard,
+			},
+		})
+		if coatPass != nil {
+			coatPass.SetPipeline(r.wetCoatPipe)
+			coatPass.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+			coatPass.SetBindGroup(render3d.LightGroup, r.ssrBG)
+			for _, idx := range wetGroundList {
+				d := &r.drawables[idx]
+				coatPass.SetBindGroup(render3d.PBRDrawGroup, d.draw.BindGroup())
+				coatPass.SetBindGroup(baseColorGroup, d.texGroup)
+				d.mesh.Draw(coatPass)
+			}
+			r.skyDome.DrawRain(coatPass)
+			coatPass.End()
+		}
+	}
 	t2 := time.Now()
 
 	// Run Bloom on the 4x MSAA-resolved HDR color texture and write final image to the swapchain.
@@ -1613,4 +2137,70 @@ func clamp01(v float32) float32 {
 		return 1
 	}
 	return v
+}
+
+func (r *Renderer) ensureSSRTargets(w, h uint32) bool {
+	if r.dev == nil || r.ssrLayout == nil || w == 0 || h == 0 {
+		return false
+	}
+	if r.ssrW == w && r.ssrH == h && r.ssrSceneSnapRT != nil && r.ssrSceneSnapRT.Valid() && r.ssrDepthRT != nil && r.ssrDepthRT.Valid() && r.ssrBG != nil {
+		return true
+	}
+	dw := max(w/2, 1)
+	dh := max(h/2, 1)
+
+	snapRT, err := r.dev.CreateRenderTarget(r.cx, gpu.RenderTargetDesc{
+		Label:       "street.ssr_scene_snap",
+		Width:       w,
+		Height:      h,
+		ColorFormat: r.msaa.ColorFormat(),
+		SampleCount: 1,
+		Retained:    true,
+	})
+	if err != nil {
+		fmt.Printf("ensureSSRTargets snapRT err: %v\n", err)
+		return false
+	}
+	depthRT, err := r.dev.CreateRenderTarget(r.cx, gpu.RenderTargetDesc{
+		Label:       "street.ssr_depth_half",
+		Width:       dw,
+		Height:      dh,
+		DepthFormat: gpu.FormatDepth32Float,
+		SampleCount: 1,
+		Retained:    true,
+	})
+	if err != nil {
+		_ = snapRT.Close()
+		fmt.Printf("ensureSSRTargets depthRT err: %v\n", err)
+		return false
+	}
+	bg, err := r.dev.CreateBindGroupDesc(r.cx, gpu.BindGroupDesc{
+		Label:  "street.ssr_bg",
+		Layout: r.ssrLayout,
+		Entries: []gpu.BindGroupEntry{
+			{Binding: 0, Texture: snapRT.Color},
+			{Binding: 1, Texture: depthRT.Depth},
+			{Binding: 2, Sampler: r.ssrLinearSamp},
+			{Binding: 3, Sampler: r.ssrPointSamp},
+		},
+	})
+	if err != nil {
+		_ = snapRT.Close()
+		_ = depthRT.Close()
+		fmt.Printf("ensureSSRTargets bindgroup err: %v\n", err)
+		return false
+	}
+	if r.ssrSceneSnapRT != nil {
+		_ = r.ssrSceneSnapRT.Close()
+	}
+	if r.ssrDepthRT != nil {
+		_ = r.ssrDepthRT.Close()
+	}
+	r.ssrSceneSnapRT = snapRT
+	r.ssrDepthRT = depthRT
+	r.ssrBG = bg
+	r.ssrW = w
+	r.ssrH = h
+	r.ssrDepthReady = false
+	return true
 }

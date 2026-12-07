@@ -1856,49 +1856,143 @@ fn shotengai_road_y(z: f32) -> f32 {
 	return clamp(2.0 + (z - 88.0) * 0.076, 0.5, 31.0);
 }
 
-fn wet_hash2(p: vec2<f32>) -> f32 {
-	let q = fract(p * vec2<f32>(0.1031, 0.1030));
-	let d = dot(q, q.yx + 33.33);
+// Exact procedural noise & drenched wet-layer model ported from blender-works/streets/native/playground-street.ts.
+fn pg_wet_hash(p: vec2<f32>) -> f32 {
+	let q = fract(p * vec2<f32>(127.1, 311.7));
+	let d = dot(q, q + vec2<f32>(34.23, 19.17));
 	return fract((q.x + q.y) * d);
 }
 
-fn wet_noise2(p: vec2<f32>) -> f32 {
-	let i = floor(p);
+fn pg_wet_noise(p: vec2<f32>) -> f32 {
+	let i0 = floor(p);
 	let f = fract(p);
 	let u = f * f * (3.0 - 2.0 * f);
-	let a = wet_hash2(i);
-	let b = wet_hash2(i + vec2<f32>(1.0, 0.0));
-	let c = wet_hash2(i + vec2<f32>(0.0, 1.0));
-	let d = wet_hash2(i + vec2<f32>(1.0, 1.0));
+	let a = pg_wet_hash(i0);
+	let b = pg_wet_hash(i0 + vec2<f32>(1.0, 0.0));
+	let c = pg_wet_hash(i0 + vec2<f32>(0.0, 1.0));
+	let d = pg_wet_hash(i0 + vec2<f32>(1.0, 1.0));
 	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-fn eval_wet_pavement(world_pos: vec3<f32>, world_normal: vec3<f32>) -> vec4<f32> {
+fn pg_wet_fbm(p: vec2<f32>) -> f32 {
+	var v = 0.0;
+	var a = 0.5;
+	var q = p;
+	for (var k = 0; k < 4; k = k + 1) {
+		v = v + a * pg_wet_noise(q);
+		q = q * 2.03 + vec2<f32>(17.3, 9.7);
+		a = a * 0.5;
+	}
+	return v;
+}
+
+// Screen-space cotangent frame normal mapping (decodes tangent-space GLB normalTexture without vertex tangents).
+fn eval_cotangent_normal(
+	geom_n: vec3<f32>,
+	dp1: vec3<f32>,
+	dp2: vec3<f32>,
+	duv1: vec2<f32>,
+	duv2: vec2<f32>,
+	norm_sample: vec3<f32>,
+	strength: f32,
+) -> vec3<f32> {
+	let map_xy = (norm_sample.xy * 2.0 - vec2<f32>(1.0, 1.0)) * strength;
+	if (abs(map_xy.x) + abs(map_xy.y) < 0.012) {
+		return geom_n;
+	}
+	let dp2perp = cross(dp2, geom_n);
+	let dp1perp = cross(geom_n, dp1);
+	let t_vec = dp2perp * duv1.x + dp1perp * duv2.x;
+	let b_vec = dp2perp * duv1.y + dp1perp * duv2.y;
+	let invmax = inverseSqrt(max(dot(t_vec, t_vec), dot(b_vec, b_vec)) + 1e-8);
+	let map_z = sqrt(max(1.0 - dot(map_xy, map_xy), 0.02));
+	return normalize(t_vec * (map_xy.x * invmax) + b_vec * (map_xy.y * invmax) + geom_n * map_z);
+}
+
+struct DrenchedWetResult {
+	base: vec3<f32>,
+	normal: vec3<f32>,
+	roughness: f32,
+	metallic: f32,
+	damp: f32,
+	puddle: f32,
+}
+
+// Port of DRENCHED_WET_LAYER + Cycles wet-road calibration (playground-street.ts & cycles_realism.py):
+// Keep standing puddles mirror-flat (98.5% geom_normal) and wet granite pavers subtly beveled (~12% brick normalMap)
+// with delicate distance-faded capillary micro-ripples so reflections shimmer naturally without swimming-pool waves.
+fn eval_drenched_wet(
+	world_pos: vec3<f32>,
+	geom_normal: vec3<f32>,
+	mapped_normal: vec3<f32>,
+	base_color: vec3<f32>,
+	base_rough: f32,
+	base_metal: f32,
+	dist: f32,
+) -> DrenchedWetResult {
+	var o: DrenchedWetResult;
+	o.base = base_color;
+	o.normal = mapped_normal;
+	o.roughness = base_rough;
+	o.metallic = base_metal;
+	o.damp = 0.0;
+	o.puddle = 0.0;
+
 	let rain_amt = atmo.sky_horizon.w;
 	let in_tower = stack_in_bounds(world_pos) && world_pos.y > stack_lights.bounds_min.w + 1.2;
-	if (rain_amt <= 0.01 || world_normal.y < 0.72 || in_tower) {
-		return vec4<f32>(world_normal, 0.0);
+	if (rain_amt <= 0.01 || geom_normal.y <= 0.35 || in_tower) {
+		return o;
 	}
-	let up_mask = smoothstep(0.72, 0.90, world_normal.y);
-	let n1 = wet_noise2(world_pos.xz * 0.18);
-	let n2 = wet_noise2(world_pos.xz * 0.58 + vec2<f32>(11.3, 5.7));
-	let puddle = smoothstep(0.24, 0.72, n1 * 0.65 + n2 * 0.35);
-	let damp = mix(0.72, 0.98, puddle) * rain_amt * up_mask;
 
-	// Subtle brushed asphalt micro-grain + animated raindrop ripples in puddles.
-	let grain_x = (wet_noise2(vec2<f32>(world_pos.x * 5.5, world_pos.z * 0.85)) - 0.5) * 0.014;
-	let grain_z = (wet_noise2(vec2<f32>(world_pos.x * 1.4 + 19.1, world_pos.z * 2.6)) - 0.5) * 0.018;
-	let t = atmo.hemi_sky.w;
-	let cell = floor(world_pos.xz * 1.55);
-	let local = fract(world_pos.xz * 1.55) - vec2<f32>(0.5, 0.5);
-	let h = wet_hash2(cell);
-	let phase = fract(t * 1.35 + h);
-	let r_dist = length(local - (vec2<f32>(h, fract(h * 7.13)) - 0.5) * 0.45);
-	let ring = sin(max(r_dist - phase * 0.55, 0.0) * 34.0) * exp(-r_dist * 6.8) * (1.0 - phase);
-	let rip_dir = normalize(vec2<f32>(local.x + 0.0001, local.y + 0.0001));
-	let pert = vec2<f32>(grain_x, grain_z) * (1.0 - puddle * 0.55) + rip_dir * (ring * 0.016 * puddle);
-	let wet_n = normalize(vec3<f32>(world_normal.x + pert.x * rain_amt, world_normal.y, world_normal.z + pert.y * rain_amt));
-	return vec4<f32>(wet_n, damp);
+	let rel_y = world_pos.y - shotengai_road_y(world_pos.z);
+	let street_lvl = 1.0 - smoothstep(2.4, 5.8, rel_y);
+	let wet = rain_amt * mix(0.28, 0.98, street_lvl);
+	let up = smoothstep(0.45, 0.85, geom_normal.y);
+	let flat = smoothstep(0.88, 0.97, geom_normal.y);
+
+	let scale = 6.2;
+	let macro_n = pg_wet_fbm(world_pos.xz / scale);
+	let micro_n = pg_wet_fbm(world_pos.xz / (scale * 0.35) + vec2<f32>(5.2, 1.3));
+	let sheen = clamp(macro_n * 0.68 + micro_n * 0.32, 0.0, 1.0);
+	let level = 0.36 + 0.20 * wet;
+	let pud = (1.0 - smoothstep(level - 0.08, level + 0.08, macro_n)) * flat * street_lvl;
+
+	// Wet stone pavers keep glossy micro-roughness (0.075..0.185) so reflections stretch vertically;
+	// shallow rain puddles are smoother (0.036) without turning into a dead-sharp glass mirror.
+	let film_rough = mix(0.075, 0.185, sheen);
+	var rough = mix(base_rough, min(base_rough, film_rough), wet * up);
+	rough = mix(rough, 0.036, pud);
+
+	let damp = max(wet * (0.72 + 0.28 * (1.0 - sheen)), pud) * up;
+	// Match web/atmosphere.js:993: keep wet granite paver tone readable (~72% damp, ~58% in puddles).
+	let wet_darken = mix(0.74, 0.58, pud);
+	let col = base_color * mix(1.0, wet_darken, damp * (1.0 - base_metal));
+	let metal = mix(base_metal, 0.0, pud);
+
+	// Distance-fade micro-bump so midground/far wet road never aliases into noisy speckles.
+	let bump_fade = 1.0 / (1.0 + 0.0025 * dist * dist);
+	let brick_keep = 0.24 * (0.50 + 0.50 * sheen) * bump_fade;
+	var n = normalize(mix(geom_normal, mapped_normal, mix(1.0, brick_keep, wet * up)));
+	n = normalize(mix(n, geom_normal, 0.90 * pud));
+
+	if (up > 0.6 && street_lvl > 0.1 && bump_fade > 0.04) {
+		let t = atmo.hemi_sky.w;
+		let und_x = pg_wet_noise(world_pos.xz * 0.95 + vec2<f32>(3.1, 7.4)) - 0.5;
+		let und_z = pg_wet_noise(world_pos.xz * 0.95 + vec2<f32>(15.7, 2.9)) - 0.5;
+		let rip_a = pg_wet_noise(world_pos.xz * 5.6 + vec2<f32>(t * 2.6, -t * 2.1)) - 0.5;
+		let rip_b = pg_wet_noise(world_pos.xz * 5.6 + vec2<f32>(-t * 2.3, t * 2.8)) - 0.5;
+		let und_amp = rain_amt * (0.0085 + 0.0045 * pud) * street_lvl * bump_fade;
+		let rip_amp = rain_amt * (0.0048 + 0.0065 * pud) * street_lvl * bump_fade;
+		n = normalize(n + vec3<f32>(und_x * und_amp + rip_a * rip_amp, 0.0, und_z * und_amp + rip_b * rip_amp));
+	}
+
+	o.base = col;
+	o.normal = n;
+	o.roughness = rough;
+	o.metallic = metal;
+	o.damp = damp;
+	o.puddle = pud;
+	return o;
 }
 
 fn eval_street_corridor_gi(
@@ -1908,7 +2002,6 @@ fn eval_street_corridor_gi(
 	base_color: vec3<f32>,
 	metallic: f32,
 	dist: f32,
-	wet_f: f32,
 ) -> vec3<f32> {
 	let in_tower = stack_in_bounds(world_pos) && world_pos.y > stack_lights.bounds_min.w + 1.2;
 	if (in_tower) {
@@ -1919,8 +2012,7 @@ fn eval_street_corridor_gi(
 	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
 	var out_col = vec3<f32>(0.0, 0.0, 0.0);
 
-	// 1. Warm Shotengai global illumination for distant street blocks & mid-ground upper dark facades,
-	// avoiding per-light GPU loops far from the camera while eliminating pitch-black mid/far buildings.
+	// Warm Shotengai global illumination for distant street blocks & mid-ground upper dark facades.
 	if (night_t > 0.005) {
 		let corridor_x = 1.0 - smoothstep(18.0, 78.0, abs(world_pos.x));
 		let corridor_z = smoothstep(58.0, 108.0, world_pos.z) * (1.0 - smoothstep(445.0, 520.0, world_pos.z));
@@ -1929,7 +2021,6 @@ fn eval_street_corridor_gi(
 			let road_y = shotengai_road_y(world_pos.z);
 			let rel_h = world_pos.y - road_y;
 			let m = clamp(metallic, 0.0, 1.0);
-			// Lift near-black timber/charcoal albedos gently for indirect canyon bounce so dark facades retain form.
 			let gi_albedo = mix(base_color, max(base_color, vec3<f32>(0.15, 0.13, 0.14)), 0.62) * (1.0 - m);
 			let inward_dir = select(1.0, -1.0, world_pos.x >= 0.0);
 			let inward_x = clamp(inward_dir * n.x, 0.0, 1.0);
@@ -1950,89 +2041,62 @@ fn eval_street_corridor_gi(
 		}
 	}
 
-	// 2. Rain-slicked street-canyon water coat: silvery-blue sky sheen down the open center lane
-	// framed by dark architectural silhouettes along both curbs so warm lantern/shop streaks pop.
-	if (wet_f > 0.01) {
-		let refl = reflect(-view_dir, n);
-		let ndotv = max(dot(n, view_dir), 0.001);
-		let omv = clamp(1.0 - ndotv, 0.0, 1.0);
-		let fresnel = mix(0.22, 0.88, omv * omv * omv * omv) * wet_f;
-
-		// Compensate for Shotengai's ~4.5 deg downhill slope so downhill reflections sample above the horizon.
-		let sky_dir = normalize(vec3<f32>(refl.x, max(refl.y + 0.15, 0.06), refl.z));
-		let raw_sky = sample_sky_dir(sky_dir);
-		let sky_sheen = raw_sky * 0.95 + (atmo.hemi_sky.rgb * 0.24 + vec3<f32>(0.042, 0.048, 0.062)) * night_t;
-
-		let in_canyon_z = smoothstep(70.0, 110.0, world_pos.z) * (1.0 - smoothstep(445.0, 495.0, world_pos.z));
-		let hit_x = world_pos.x + refl.x * 26.0;
-		let open_ray = 1.0 - smoothstep(4.6, 8.6, abs(hit_x));
-		let open_pos = 1.0 - smoothstep(4.4, 7.5, abs(world_pos.x));
-		let canyon_open = mix(1.0, open_ray * mix(0.26, 1.0, open_pos), in_canyon_z);
-
-		let side_warm = vec3<f32>(0.052, 0.035, 0.020) * night_t * in_canyon_z;
-		let bldg_sil = sky_sheen * 0.13 + side_warm;
-		let env_refl = mix(bldg_sil, sky_sheen, canyon_open);
-		let brush = 0.86 + 0.28 * wet_noise2(vec2<f32>(world_pos.x * 6.0, world_pos.z * 0.50));
-		out_col = out_col + env_refl * (fresnel * brush * 0.84);
-	}
-
 	return out_col;
 }
 
-fn eval_wet_light_streak(
+// Physical GGX point-light specular lobe on wet pavers/puddles (driven purely by real brick normalMap + rain ripples).
+fn eval_wet_point_glint(
 	to_l: vec3<f32>,
 	n: vec3<f32>,
 	fwd_xz: vec2<f32>,
 	right_xz: vec2<f32>,
 	sin_elev_v: f32,
-	wet_f: f32,
+	rough: f32,
 	width_scale: f32,
-) -> vec2<f32> {
+) -> f32 {
 	let s_fwd = dot(to_l.xz, fwd_xz);
-	if (s_fwd <= 0.25 || s_fwd >= 62.0) {
-		return vec2<f32>(0.0, 0.0);
+	if (s_fwd <= 0.25 || s_fwd >= 48.0) {
+		return 0.0;
 	}
-	let sigma_h = (mix(0.24, 0.13, wet_f) + s_fwd * mix(0.024, 0.013, wet_f)) * width_scale;
+	let r_fac = clamp((rough - 0.015) / 0.13, 0.0, 1.0);
+	let sigma_h = (mix(0.055, 0.13, r_fac) + s_fwd * mix(0.005, 0.012, r_fac)) * width_scale;
 	let perp_h = abs(dot(to_l.xz, right_xz));
-	if (perp_h >= sigma_h * 3.2) {
-		return vec2<f32>(0.0, 0.0);
+	if (perp_h >= sigma_h * 3.0) {
+		return 0.0;
 	}
 	let h_above = max(dot(to_l, n), 0.08);
 	let slant_d = sqrt(s_fwd * s_fwd + h_above * h_above);
 	let sin_elev_l = h_above / max(slant_d, 0.25);
-	let sigma_e = mix(0.30, 0.21, wet_f);
+	let sigma_e = mix(0.055, 0.135, r_fac);
 	let d_elev = (sin_elev_l - sin_elev_v) / sigma_e;
+	if (abs(d_elev) >= 3.0) {
+		return 0.0;
+	}
 	let long_env = exp(-0.5 * d_elev * d_elev);
-	let lat_env = exp(-0.5 * (perp_h * perp_h) / max(sigma_h * sigma_h, 0.002));
-	let core_t = exp(-1.4 * (perp_h * perp_h) / max(sigma_h * sigma_h, 0.002)) * exp(-0.8 * d_elev * d_elev);
-	let t_z = clamp(s_fwd / 62.0, 0.0, 1.0);
+	let lat_env = exp(-0.5 * (perp_h * perp_h) / max(sigma_h * sigma_h, 0.0008));
+	let t_z = clamp(s_fwd / 48.0, 0.0, 1.0);
 	let one_mz = 1.0 - t_z * t_z;
-	let dist_atten = (one_mz * one_mz) / (1.0 + 0.018 * s_fwd);
-	return vec2<f32>(lat_env * long_env * dist_atten, core_t);
+	return lat_env * long_env * (one_mz * one_mz) / (1.0 + 0.055 * s_fwd + 0.0014 * s_fwd * s_fwd);
 }
 
 fn eval_street_lights(
 	world_pos: vec3<f32>,
-	world_normal: vec3<f32>,
+	eff_normal: vec3<f32>,
 	view_dir: vec3<f32>,
-	base_color: vec3<f32>,
+	eff_base: vec3<f32>,
 	metallic: f32,
-	roughness: f32,
+	eff_rough: f32,
+	damp: f32,
 	dist: f32,
 ) -> vec3<f32> {
 	if (!street_in_bounds(world_pos)) {
 		return vec3<f32>(0.0, 0.0, 0.0);
 	}
 
-	let wet_info = eval_wet_pavement(world_pos, normalize(world_normal));
-	let n = wet_info.xyz;
-	let wet_f = wet_info.w;
-
-	// Focus real per-light diffuse PBR within ~114m of the camera (smoothly handing off to eval_street_corridor_gi),
-	// while wet-road reflections run down the entire street up to 300m.
+	let n = normalize(eff_normal);
 	let near_fade = 1.0 - smoothstep(68.0, 114.0, dist);
 	let do_diff = near_fade > 0.002;
-	let do_wet = wet_f > 0.02 && dist < 300.0;
+	let do_wet = damp > 0.08 && n.y > 0.55 && dist < 240.0;
 	if (!do_diff && !do_wet) {
 		return vec3<f32>(0.0, 0.0, 0.0);
 	}
@@ -2047,14 +2111,11 @@ fn eval_street_lights(
 	}
 
 	let m = clamp(metallic, 0.0, 1.0);
-	let base_r = clamp(roughness, 0.12, 1.0);
-	let wet_r = mix(0.18, 0.045, wet_f);
-	let r = mix(base_r, min(base_r, wet_r), wet_f);
+	let r = clamp(eff_rough, 0.025, 1.0);
 	let alpha = r * r;
-	let a2 = max(alpha * alpha, 0.0025);
-	let eff_col = base_color * mix(1.0, 0.42, wet_f);
-	let kd_color = eff_col * (1.0 - m);
-	let f0 = mix(vec3<f32>(0.04 + 0.03 * wet_f), eff_col, m);
+	let a2 = max(alpha * alpha, 0.0012);
+	let kd_color = eff_base * (1.0 - m);
+	let f0 = mix(vec3<f32>(0.04), eff_base, m);
 	let ndotv = max(dot(n, view_dir), 0.001);
 	let one_m_v = clamp(1.0 - ndotv, 0.0, 1.0);
 	let pow5 = one_m_v * one_m_v * one_m_v * one_m_v * one_m_v;
@@ -2069,11 +2130,11 @@ fn eval_street_lights(
 	);
 	let right_xz = vec2<f32>(-fwd_xz.y, fwd_xz.x);
 	let sin_elev_v = clamp(dot(view_dir, n), 0.03, 0.85);
-	let wet_fresnel = mix(0.28, 0.94, pow5) * wet_f;
+	let wet_fresnel = mix(0.06, 0.65, one_m_v * one_m_v * one_m_v * one_m_v) * damp;
 	let road_corridor = abs(world_pos.x) < 14.5;
 
 	var acc = vec3<f32>(0.0, 0.0, 0.0);
-	var wet_refl_acc = vec3<f32>(0.0, 0.0, 0.0);
+	var wet_glint_acc = vec3<f32>(0.0, 0.0, 0.0);
 	var k: u32 = idx_start;
 
 	for (var step: u32 = 0u; step < 512u; step = step + 1u) {
@@ -2088,7 +2149,6 @@ fn eval_street_lights(
 		let is_lantern = kind_w > 0.5 && kind_w < 1.5;
 		let is_shop = kind_w > 2.5 && kind_w < 3.5;
 
-		// 1. Near-camera direct 3D diffuse + dry specular illumination (100% zero-eviction).
 		if (do_diff && abs(to_l.z) < rad && abs(to_l.x) < rad) {
 			let d2 = dot(to_l, to_l);
 			if (d2 < rad * rad) {
@@ -2118,8 +2178,8 @@ fn eval_street_lights(
 					let h_vec = normalize(view_dir + l_dir);
 					let ndoth = max(dot(n, h_vec), 0.0);
 					let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-					let d_ggx = a2 / max(3.14159265 * denom * denom, 0.02);
-					let spec = f_schlick * (d_ggx * 0.14 * max(ndotl, 0.0) * (1.0 - wet_f * 0.75));
+					let d_ggx = min(a2 / max(3.14159265 * denom * denom, 0.015), 16.0);
+					let spec = f_schlick * (d_ggx * 0.16 * max(ndotl, 0.0));
 					let diff = kd_color * (ndotl_w * 0.52);
 					let shop_bounce = select(vec3<f32>(0.0, 0.0, 0.0), (kd_color * 0.28 + vec3<f32>(0.020, 0.015, 0.011)) * win, is_shop);
 					acc = acc + Lgt.color_kind.rgb * ((diff + shop_bounce + spec) * atten_diff);
@@ -2127,31 +2187,25 @@ fn eval_street_lights(
 			}
 		}
 
-		// 2. Sloped-road anisotropic wet reflection streaks (lantern rows, lamps, bollards, signs & 1F shops).
+		// Crisp vertical specular highlights for Shotengai streetlamps, hanging lanterns, signs & warm shopfronts.
 		if (do_wet) {
-			let ok_corridor = !road_corridor || abs(Lgt.pos_rad.x) < 25.0;
+			let ok_corridor = !road_corridor || abs(Lgt.pos_rad.x) < 24.0;
 			let h_above = dot(to_l, n);
-			if (ok_corridor && h_above > 0.08 && h_above < 26.0) {
-				var streak_val = 0.0;
-				var core_t = 0.0;
+			if (ok_corridor && h_above > 0.10 && h_above < 25.0) {
+				var g = 0.0;
 				if (is_lantern) {
-					let s0 = eval_wet_light_streak(to_l + vec3<f32>(0.0, -0.04, -0.62), n, fwd_xz, right_xz, sin_elev_v, wet_f, 0.84);
-					let s1 = eval_wet_light_streak(to_l + vec3<f32>(0.0, 0.04, 0.62), n, fwd_xz, right_xz, sin_elev_v, wet_f, 0.84);
-					streak_val = (s0.x + s1.x) * 0.64;
-					core_t = max(s0.y, s1.y);
+					let g0 = eval_wet_point_glint(to_l + vec3<f32>(0.0, -0.04, -0.58), n, fwd_xz, right_xz, sin_elev_v, r, 0.72);
+					let g1 = eval_wet_point_glint(to_l + vec3<f32>(0.0, 0.04, 0.58), n, fwd_xz, right_xz, sin_elev_v, r, 0.72);
+					g = (g0 + g1) * 0.60;
 				} else {
-					let w_scale = select(select(1.10, 1.80, is_shop), 1.15, is_lamp);
-					let s0 = eval_wet_light_streak(to_l, n, fwd_xz, right_xz, sin_elev_v, wet_f, w_scale);
-					streak_val = s0.x;
-					core_t = s0.y;
+					let w_sc = select(select(0.88, 1.30, is_shop), 1.02, is_lamp);
+					g = eval_wet_point_glint(to_l, n, fwd_xz, right_xz, sin_elev_v, r, w_sc);
 				}
-				if (streak_val > 0.0005) {
+				if (g > 0.0005) {
 					let max_c = max(Lgt.color_kind.x, max(Lgt.color_kind.y, Lgt.color_kind.z));
-					let hot_white = vec3<f32>(1.0, 0.90, 0.72) * max_c;
-					let white_mix = core_t * select(0.24, 0.62, is_lamp || is_lantern);
-					let streak_col = mix(Lgt.color_kind.rgb, hot_white, white_mix);
-					let refl_gain = select(select(0.82, 0.48, is_shop), 1.25, is_lamp || is_lantern);
-					wet_refl_acc = wet_refl_acc + streak_col * (streak_val * wet_fresnel * refl_gain);
+					let warm_core = mix(Lgt.color_kind.rgb, vec3<f32>(1.0, 0.95, 0.84) * max_c, select(0.28, 0.65, is_lamp || is_lantern));
+					let gain = select(select(0.62, 0.16, is_shop), select(1.75, 2.15, is_lamp), is_lamp || is_lantern);
+					wet_glint_acc = wet_glint_acc + warm_core * (g * wet_fresnel * gain);
 				}
 			}
 		}
@@ -2161,9 +2215,9 @@ fn eval_street_lights(
 
 	let acc_luma = dot(acc, vec3<f32>(0.2126, 0.7152, 0.0722));
 	let diff_out = (acc / (1.0 + acc_luma * 0.42)) * near_fade;
-	let refl_luma = dot(wet_refl_acc, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let refl_out = wet_refl_acc / (1.0 + refl_luma * 0.08);
-	return diff_out + refl_out;
+	let glint_luma = dot(wet_glint_acc, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let glint_out = wet_glint_acc / (1.0 + glint_luma * 0.25);
+	return diff_out + glint_out;
 }
 
 fn eval_street_glass_glow(world_pos: vec3<f32>, world_normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {

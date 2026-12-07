@@ -134,9 +134,11 @@ func Root(cx *core.Scope) core.Node {
 		if err != nil {
 			msg := err.Error()
 			loadErr.Store(&msg)
+			errSig.Set(msg)
 			return
 		}
 		loadedScene.Store(sc)
+		statusSig.Set("Uploading GPU meshes & textures...")
 	}()
 
 	setOverview := func() {
@@ -469,7 +471,7 @@ func Root(cx *core.Scope) core.Node {
 				}
 			}
 			if attached {
-				prog, done := renderer.StepUpload(128)
+				prog, done := renderer.StepUpload(256)
 				if !done {
 					statusSig.Set(fmt.Sprintf("Uploading GPU assets: %.0f%%", prog*100))
 				} else {

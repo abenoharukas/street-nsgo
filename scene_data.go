@@ -69,8 +69,11 @@ type SceneConfig struct {
 type streetMaterial struct {
 	Name           string
 	PBR            render3d.PBRMaterial
-	BaseTexIdx     int // -1 if none
-	EmissiveTexIdx int // -1 if none
+	BaseTexIdx     int     // -1 if none
+	EmissiveTexIdx int     // -1 if none
+	NormalTexIdx   int     // -1 if none
+	MRTexIdx       int     // -1 if none
+	NormalScale    float32 // 1.0 default
 	AlphaMode      string
 	AlphaCutoff    float32
 	DoubleSide     bool
@@ -97,6 +100,7 @@ type streetInstance struct {
 type streetScene struct {
 	Config         SceneConfig
 	Images         []image.Image
+	ImageIsLinear  []bool
 	Materials      []streetMaterial
 	Meshes         []streetMesh
 	Instances      []streetInstance
@@ -174,7 +178,14 @@ type rawGLBDoc struct {
 			BaseColorTexture *struct {
 				Index int `json:"index"`
 			} `json:"baseColorTexture"`
+			MetallicRoughnessTexture *struct {
+				Index int `json:"index"`
+			} `json:"metallicRoughnessTexture"`
 		} `json:"pbrMetallicRoughness"`
+		NormalTexture *struct {
+			Index int      `json:"index"`
+			Scale *float32 `json:"scale"`
+		} `json:"normalTexture"`
 		EmissiveFactor  []float32 `json:"emissiveFactor"`
 		EmissiveTexture *struct {
 			Index int `json:"index"`
@@ -275,6 +286,7 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 	matBase := len(out.Materials)
 	meshBase := len(out.Meshes)
 	out.Images = append(out.Images, make([]image.Image, len(doc.Images))...)
+	out.ImageIsLinear = append(out.ImageIsLinear, make([]bool, len(doc.Images))...)
 	out.Materials = append(out.Materials, make([]streetMaterial, len(doc.Materials))...)
 	out.Meshes = append(out.Meshes, make([]streetMesh, len(doc.Meshes))...)
 
@@ -337,6 +349,9 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 			},
 			BaseTexIdx:     -1,
 			EmissiveTexIdx: -1,
+			NormalTexIdx:   -1,
+			MRTexIdx:       -1,
+			NormalScale:    1.0,
 			AlphaMode:      m.AlphaMode,
 			AlphaCutoff:    cutoff,
 			DoubleSide:     m.DoubleSided,
@@ -359,6 +374,27 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 					if out.Images[imgBase+*src] != nil {
 						mat.BaseTexIdx = imgBase + *src
 					}
+				}
+			}
+			if p.MetallicRoughnessTexture != nil && p.MetallicRoughnessTexture.Index >= 0 && p.MetallicRoughnessTexture.Index < len(doc.Textures) {
+				if src := doc.Textures[p.MetallicRoughnessTexture.Index].Source; src != nil && *src >= 0 && *src < len(doc.Images) {
+					if out.Images[imgBase+*src] != nil {
+						idx := imgBase + *src
+						mat.MRTexIdx = idx
+						out.ImageIsLinear[idx] = true
+					}
+				}
+			}
+		}
+		if m.NormalTexture != nil && m.NormalTexture.Index >= 0 && m.NormalTexture.Index < len(doc.Textures) {
+			if m.NormalTexture.Scale != nil {
+				mat.NormalScale = *m.NormalTexture.Scale
+			}
+			if src := doc.Textures[m.NormalTexture.Index].Source; src != nil && *src >= 0 && *src < len(doc.Images) {
+				if out.Images[imgBase+*src] != nil {
+					idx := imgBase + *src
+					mat.NormalTexIdx = idx
+					out.ImageIsLinear[idx] = true
 				}
 			}
 		}

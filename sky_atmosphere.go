@@ -327,7 +327,13 @@ fn sample_sky_dir(dir: vec3<f32>) -> vec3<f32> {
 	let horizon_band = exp(-abs(y) * 5.0);
 	let mie_wide = pow(cos_s, 4.0) * (0.28 + 0.55 * horizon_band) * atmo.glow_color.w;
 	let mie_tight = pow(cos_s, 36.0) * 0.65 * atmo.glow_color.w;
-	col = col + atmo.glow_color.rgb * (mie_wide + mie_tight);
+	let rain_amt = atmo.sky_horizon.w;
+	col = col + atmo.glow_color.rgb * ((mie_wide + mie_tight) * (1.0 - rain_amt * 0.72));
+	if (rain_amt > 0.01) {
+		let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+		let overcast = vec3<f32>(luma * 0.90 + 0.022, luma * 0.96 + 0.026, luma * 1.08 + 0.034);
+		col = mix(col, overcast, rain_amt * 0.62);
+	}
 	return col;
 }
 
@@ -487,9 +493,10 @@ fn fs_rain(in: RainOut) -> @location(0) vec4<f32> {
 	let uv = in.ndc * 0.5 + 0.5;
 	let t = atmo.hemi_sky.w;
 	var streak = 0.0;
-	streak = streak + rain_layer(uv, t, 140.0, 9.0, 5.2, 0.045, 1.0) * 0.42;
-	streak = streak + rain_layer(uv, t, 220.0, 13.0, 6.8, 0.055, 13.0) * 0.32;
-	let alpha = clamp(streak * rain_amt * 0.14, 0.0, 0.14);
+	streak = streak + rain_layer(uv, t, 128.0, 8.5, 5.4, 0.048, 1.0) * 0.48;
+	streak = streak + rain_layer(uv, t, 210.0, 12.5, 6.9, 0.058, 13.0) * 0.36;
+	streak = streak + rain_layer(uv, t, 310.0, 18.0, 8.2, 0.064, 29.0) * 0.22;
+	let alpha = clamp(streak * rain_amt * 0.19, 0.0, 0.20);
 	if (alpha <= 0.002) {
 		discard;
 	}
