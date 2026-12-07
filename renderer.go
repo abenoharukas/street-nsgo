@@ -483,8 +483,8 @@ fn wet_srgb_encode(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn ssr_linear_z(d: f32) -> f32 {
-	// PerspectiveProjection(near=1.0, far=6000.0) in [0, 1] NDC depth.
-	return 6000.0 / max(6000.0 - d * 5999.0, 0.001);
+	// PerspectiveProjection(near=0.5, far=6000.0) in [0, 1] NDC depth.
+	return 3000.0 / max(6000.0 - d * 5999.5, 0.001);
 }
 
 // 6-tap smooth anisotropic GGX kernel at half-res (combined with bilinear upsampling = 24x effective filter).

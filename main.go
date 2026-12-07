@@ -5,6 +5,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nsgo-dev/game/pkg/math3d"
 	"github.com/nsgo-dev/game/pkg/scene3d"
@@ -23,70 +24,214 @@ func main() {
 	)
 }
 
+const (
+	walkEyeHeight        = 1.7
+	walkMoveSpeed        = 12.0
+	flyMoveSpeed         = 24.0
+	jumpInitSpeed        = 6.8
+	walkGravity          = 18.0
+	moveHorizAccel       = 14.0
+	flyCoastAccel        = 5.0
+	pitchLimitRad        = math.Pi/2 - 0.08
+	spaceDoubleTapWindow = 400 * time.Millisecond
+	camNearPlane         = 0.5
+	camFarPlane          = 6000.0
+)
+
+// flyCamera implements the Web-parity Minecraft-style first-person controller:
+// WASD walks along the terrain/stairs at eye height 1.7 m, single-tap Space jumps,
+// double-tap Space toggles creative flight (hold Space/E to climb, hold Shift/Q to
+// descend, touch down or double-tap Space again to return to ground walking).
 type flyCamera struct {
-	mu    sync.Mutex
-	pos   math3d.Vec3
-	yaw   float64 // radians, 0 looks toward -Z
-	pitch float64 // radians
-	fov   float32 // vertical degrees
+	mu             sync.Mutex
+	pos            math3d.Vec3
+	vel            math3d.Vec3
+	yaw            float64 // radians, 0 looks toward -Z
+	pitch          float64 // radians
+	fov            float32 // vertical degrees
+	flying         bool
+	grounded       bool
+	snappedToScene bool
+	lastSpaceTap   time.Time
 }
 
 func newFlyCamera() *flyCamera {
 	c := &flyCamera{fov: 52}
-	c.setLookAt(math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0}, math3d.Vec3{X: -2.2, Y: 23.2, Z: 352.0}, 52)
+	c.setLookAt(math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0}, math3d.Vec3{X: -2.2, Y: 23.2, Z: 352.0}, 52, false, nil)
 	return c
 }
 
-func (c *flyCamera) setLookAt(pos, target math3d.Vec3, fovDeg float32) {
+func (c *flyCamera) isFlying() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pos = pos
+	return c.flying
+}
+
+func (c *flyCamera) setLookAt(pos, target math3d.Vec3, fovDeg float32, preserveFlight bool, sc *streetScene) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	dir := target.Sub(pos).Norm()
 	c.yaw = math.Atan2(-float64(dir.X), -float64(dir.Z))
-	c.pitch = math.Asin(float64(clamp01(dir.Y*0.5+0.5)*2 - 1))
-	if c.pitch > 1.45 {
-		c.pitch = 1.45
+	sy := math.Max(-1.0, math.Min(1.0, float64(dir.Y)))
+	c.pitch = math.Asin(sy)
+	if c.pitch > pitchLimitRad {
+		c.pitch = pitchLimitRad
 	}
-	if c.pitch < -1.45 {
-		c.pitch = -1.45
+	if c.pitch < -pitchLimitRad {
+		c.pitch = -pitchLimitRad
 	}
 	if fovDeg > 10 {
 		c.fov = fovDeg
+	}
+	c.vel = math3d.Vec3{}
+	c.lastSpaceTap = time.Time{}
+	groundY := sampleGroundHeight(sc, pos.X, pos.Z, pos.Y-walkEyeHeight, false) + walkEyeHeight
+	if preserveFlight && pos.Y > groundY+0.6 {
+		c.pos = pos
+		c.flying = true
+		c.grounded = false
+	} else {
+		c.pos = math3d.Vec3{X: pos.X, Y: groundY, Z: pos.Z}
+		c.flying = false
+		c.grounded = true
 	}
 }
 
 func (c *flyCamera) lookBy(dx, dy float64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.yaw -= dx * 0.0045
-	c.pitch -= dy * 0.0045
-	if c.pitch > 1.45 {
-		c.pitch = 1.45
+	c.yaw -= dx * 0.0040
+	c.pitch -= dy * 0.0040
+	if c.pitch > pitchLimitRad {
+		c.pitch = pitchLimitRad
 	}
-	if c.pitch < -1.45 {
-		c.pitch = -1.45
+	if c.pitch < -pitchLimitRad {
+		c.pitch = -pitchLimitRad
 	}
 }
 
-func (c *flyCamera) move(fwd, right, up, speed float64) {
+func (c *flyCamera) onSpacePressed(now time.Time, sc *streetScene) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.lastSpaceTap.IsZero() && now.Sub(c.lastSpaceTap) <= spaceDoubleTapWindow {
+		c.lastSpaceTap = time.Time{}
+		if !c.flying {
+			c.flying = true
+			c.grounded = false
+			c.vel.Y = flyMoveSpeed
+		} else {
+			c.flying = false
+			if c.vel.Y > 0 {
+				c.vel.Y = 0
+			}
+		}
+		return
+	}
+	c.lastSpaceTap = now
+	if !c.flying {
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, false) + walkEyeHeight
+		if c.grounded || c.pos.Y <= groundY+0.08 {
+			c.vel.Y = jumpInitSpeed
+			c.grounded = false
+		}
+	}
+}
+
+func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAlias, descendAlias bool, sc *streetScene) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if sc != nil && !c.snappedToScene {
+		c.snappedToScene = true
+		if !c.flying {
+			c.pos.Y = sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, false) + walkEyeHeight
+			c.grounded = true
+		}
+	}
+
+	sy, cy := math.Sin(c.yaw), math.Cos(c.yaw)
+	fwdX, fwdZ := -sy, -cy
+	rightX, rightZ := cy, -sy
+	mx := fwdX*ahead + rightX*side
+	mz := fwdZ*ahead + rightZ*side
+	speed := float64(walkMoveSpeed)
+	if c.flying {
+		speed = float64(flyMoveSpeed)
+	}
+	if mLen := math.Hypot(mx, mz); mLen > 1e-6 {
+		mx = mx / mLen * speed
+		mz = mz / mLen * speed
+	} else {
+		mx, mz = 0, 0
+	}
+	blend := math.Min(1.0, moveHorizAccel*dt)
+	c.vel.X += float32((mx - float64(c.vel.X)) * blend)
+	c.vel.Z += float32((mz - float64(c.vel.Z)) * blend)
+
+	if c.flying {
+		climb := 0.0
+		if spaceHeld || climbAlias {
+			climb += 1.0
+		}
+		if shiftHeld || descendAlias {
+			climb -= 1.0
+		}
+		vAccel := flyCoastAccel
+		if climb != 0 {
+			vAccel = moveHorizAccel
+		}
+		vBlend := math.Min(1.0, vAccel*dt)
+		c.vel.Y += float32((climb*flyMoveSpeed - float64(c.vel.Y)) * vBlend)
+		c.pos = c.pos.Add(c.vel.Scale(float32(dt)))
+
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
+		if c.pos.Y <= groundY {
+			c.pos.Y = groundY
+			if shiftHeld || descendAlias || c.vel.Y < 0 {
+				c.vel.Y = 0
+				c.flying = false
+				c.grounded = true
+			}
+		}
+	} else {
+		prevFootY := c.pos.Y - walkEyeHeight
+		c.vel.Y -= float32(walkGravity * dt)
+		c.pos.X += c.vel.X * float32(dt)
+		c.pos.Z += c.vel.Z * float32(dt)
+		c.pos.Y += c.vel.Y * float32(dt)
+
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, false) + walkEyeHeight
+		if c.pos.Y <= groundY || (c.grounded && c.vel.Y <= 0 && c.pos.Y-groundY <= 0.45) {
+			c.pos.Y = groundY
+			c.vel.Y = 0
+			c.grounded = true
+		} else {
+			c.grounded = false
+		}
+	}
+	return c.flying
+}
+
+func (c *flyCamera) wheelStep(delta float64, sc *streetScene) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sy, cy := math.Sin(c.yaw), math.Cos(c.yaw)
-	sp, cp := math.Sin(c.pitch), math.Cos(c.pitch)
-	forward := math3d.Vec3{
-		X: float32(-sy * cp),
-		Y: float32(sp),
-		Z: float32(-cy * cp),
+	if c.flying {
+		sp, cp := math.Sin(c.pitch), math.Cos(c.pitch)
+		forward := math3d.Vec3{X: float32(-sy * cp), Y: float32(sp), Z: float32(-cy * cp)}
+		c.pos = c.pos.Add(forward.Scale(float32(delta)))
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
+		if c.pos.Y < groundY {
+			c.pos.Y = groundY
+		}
+		return
 	}
-	rightVec := math3d.Vec3{
-		X: float32(cy),
-		Y: 0,
-		Z: float32(-sy),
-	}
-	delta := forward.Scale(float32(fwd * speed)).
-		Add(rightVec.Scale(float32(right * speed))).
-		Add(math3d.Vec3{X: 0, Y: float32(up * speed), Z: 0})
-	c.pos = c.pos.Add(delta)
+	prevFootY := c.pos.Y - walkEyeHeight
+	c.pos.X += float32(-sy * delta)
+	c.pos.Z += float32(-cy * delta)
+	groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, false) + walkEyeHeight
+	c.pos.Y = groundY
+	c.grounded = true
 }
 
 func (c *flyCamera) camera(aspect float32) scene3d.Camera {
@@ -105,7 +250,7 @@ func (c *flyCamera) camera(aspect float32) scene3d.Camera {
 	}
 	cam := scene3d.Camera{
 		Pos:        pos,
-		Projection: scene3d.PerspectiveProjection(fov*math.Pi/180.0, aspect, 1.0, 6000.0),
+		Projection: scene3d.PerspectiveProjection(fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
 	}
 	cam.LookAt(pos.Add(forward), math3d.Vec3{X: 0, Y: 1, Z: 0})
 	return cam
@@ -120,6 +265,7 @@ func Root(cx *core.Scope) core.Node {
 	shadowsSig := core.NewSignal(cx, true)
 	postFXSig := core.NewSignal(cx, true)
 	rainSig := core.NewSignal(cx, false)
+	flyModeSig := core.NewSignal(cx, false)
 	fpsSig := core.NewSignal(cx, 0.0)
 	statusSig := core.NewSignal(cx, "Loading street + The Stack GLB...")
 	statsSig := core.NewSignal(cx, "—")
@@ -142,17 +288,27 @@ func Root(cx *core.Scope) core.Node {
 	}()
 
 	setOverview := func() {
-		if sc := loadedScene.Load(); sc != nil {
+		sc := loadedScene.Load()
+		// High aerial vantage overlooking Suzuran Shotengai and The Stack in flight mode.
+		cam.setLookAt(math3d.Vec3{X: 165.0, Y: 118.0, Z: 330.0}, math3d.Vec3{X: 0, Y: 42.0, Z: 95.0}, 46, true, sc)
+		flyModeSig.Set(cam.isFlying())
+	}
+	setHilltop := func() {
+		sc := loadedScene.Load()
+		if sc != nil {
 			c := sc.Config.Camera
 			pos := math3d.Vec3{X: c.Pos[0], Y: c.Pos[1], Z: c.Pos[2]}
 			tgt := math3d.Vec3{X: c.Target[0], Y: c.Target[1], Z: c.Target[2]}
-			cam.setLookAt(pos, tgt, c.FOV)
-			return
+			cam.setLookAt(pos, tgt, c.FOV, false, sc)
+		} else {
+			cam.setLookAt(math3d.Vec3{X: 14.2, Y: 51.15, Z: 556}, math3d.Vec3{X: 0, Y: 72, Z: 60}, 45, false, nil)
 		}
-		cam.setLookAt(math3d.Vec3{X: 14.2, Y: 51.15, Z: 556}, math3d.Vec3{X: 0, Y: 72, Z: 60}, 45)
+		flyModeSig.Set(cam.isFlying())
 	}
 	setWalk := func() {
-		cam.setLookAt(math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0}, math3d.Vec3{X: -2.2, Y: 23.2, Z: 352.0}, 52)
+		sc := loadedScene.Load()
+		cam.setLookAt(math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0}, math3d.Vec3{X: -2.2, Y: 23.2, Z: 352.0}, 52, false, sc)
+		flyModeSig.Set(cam.isFlying())
 	}
 	applyTimePreset := func(hour float64) {
 		hourSig.Set(hour)
@@ -160,18 +316,22 @@ func Root(cx *core.Scope) core.Node {
 	}
 
 	cx.OnKey("1", setWalk)
-	cx.OnKey("2", setOverview)
+	cx.OnKey("2", setHilltop)
+	cx.OnKey("0", setOverview)
 	cx.OnKey("3", func() { applyTimePreset(6.15) })
 	cx.OnKey("4", func() { applyTimePreset(13.5) })
 	cx.OnKey("5", func() { applyTimePreset(17.5) })
 	cx.OnKey("6", func() { applyTimePreset(18.75) })
 	cx.OnKey("7", func() { applyTimePreset(22.5) })
 	cx.OnKey("r", setWalk)
+	// Claim Space at window scope so focused UI buttons don't swallow jump / double-tap flight.
+	cx.OnKey("space", func() {})
 
 	var renderer Renderer
 	var attached bool
 	var smoothFPS float64
 	var frameTick int
+	var spaceWasHeld bool
 	var lastPan core.Point
 	var panActive bool
 
@@ -207,7 +367,7 @@ func Root(cx *core.Scope) core.Node {
 			}
 		},
 		OnWheel: func(e core.WheelEvent) {
-			cam.move(-float64(e.Delta.Y)*0.08, 0, 0, 1.0)
+			cam.wheelStep(-float64(e.Delta.Y)*0.08, loadedScene.Load())
 		},
 	}
 
@@ -259,6 +419,15 @@ func Root(cx *core.Scope) core.Node {
 								},
 								Style: core.Style{FontSize: 11, FontFamily: ui.Mono, Color: accentCol},
 							},
+							core.Text{
+								ContentFunc: func() string {
+									if flyModeSig.Get() {
+										return "FLY"
+									}
+									return "WALK"
+								},
+								Style: core.Style{FontSize: 10, FontFamily: ui.Mono, FontWeight: core.FontWeightSemibold, Color: core.RGB(0xfbbf24)},
+							},
 						},
 					},
 					core.Text{ContentFunc: statusSig.Get, Style: core.Style{FontSize: 11, FontFamily: ui.Mono, Color: textMuted}},
@@ -298,7 +467,8 @@ func Root(cx *core.Scope) core.Node {
 						Style: core.Style{Direction: core.Row, Gap: 6},
 						Children: []core.Node{
 							ui.Button{Text: "Shotengai", Variant: ui.ButtonPrimary, Size: ui.SizeSmall, Flex: 1, OnPress: setWalk},
-							ui.Button{Text: "Overview", Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Flex: 1, OnPress: setOverview},
+							ui.Button{Text: "Hilltop", Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Flex: 1, OnPress: setHilltop},
+							ui.Button{Text: "Aerial", Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Flex: 1, OnPress: setOverview},
 						},
 					},
 					core.View{
@@ -428,7 +598,7 @@ func Root(cx *core.Scope) core.Node {
 				},
 				Children: []core.Node{
 					core.Text{
-						Content: "Drag: Look  ·  WASD: Move  ·  Q/E: Down/Up  ·  1/2: Views  ·  3-7: 朝霞/白天/晚霞/蓝调/深夜",
+						Content: "Drag: Look  ·  WASD: Walk/Fly  ·  Space: Jump  ·  2×Space: Fly (Space Up / Shift Down)  ·  1/2/0: Views  ·  3-7: Time",
 						Style:   core.Style{FontSize: 11, Color: textMuted},
 					},
 				},
@@ -484,32 +654,31 @@ func Root(cx *core.Scope) core.Node {
 			if dt <= 0 || dt > 0.25 {
 				dt = 1.0 / 60.0
 			}
-			// Smooth WASD / Q / E flight.
-			var fwd, right, up float64
+			// Minecraft-style WASD ground walking + single-Space jump + double-Space creative flight.
+			var ahead, side float64
 			if core.KeyHeld(cx, "w") || core.KeyHeld(cx, "up") {
-				fwd += 1
+				ahead += 1
 			}
 			if core.KeyHeld(cx, "s") || core.KeyHeld(cx, "down") {
-				fwd -= 1
+				ahead -= 1
 			}
 			if core.KeyHeld(cx, "d") || core.KeyHeld(cx, "right") {
-				right += 1
+				side += 1
 			}
 			if core.KeyHeld(cx, "a") || core.KeyHeld(cx, "left") {
-				right -= 1
+				side -= 1
 			}
-			if core.KeyHeld(cx, "e") {
-				up += 1
+			spaceHeld := core.KeyHeld(cx, "space")
+			if spaceHeld && !spaceWasHeld {
+				cam.onSpacePressed(time.Now(), loadedScene.Load())
 			}
-			if core.KeyHeld(cx, "q") {
-				up -= 1
-			}
-			if fwd != 0 || right != 0 || up != 0 {
-				speed := 18.0 * dt
-				if core.KeyHeld(cx, "shift") {
-					speed *= 4.0
-				}
-				cam.move(fwd, right, up, speed)
+			spaceWasHeld = spaceHeld
+			shiftHeld := core.KeyHeld(cx, "shift")
+			climbAlias := core.KeyHeld(cx, "e")
+			descendAlias := core.KeyHeld(cx, "q")
+			nowFlying := cam.step(dt, ahead, side, spaceHeld, shiftHeld, climbAlias, descendAlias, loadedScene.Load())
+			if nowFlying != flyModeSig.Get() {
+				flyModeSig.Set(nowFlying)
 			}
 
 			if dt > 0 && dt < 1.0 {

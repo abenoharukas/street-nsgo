@@ -108,6 +108,7 @@ type streetScene struct {
 	TowerMatStart  int
 	TowerMeshStart int
 	TowerInstStart int
+	WalkGrid       *walkableGrid
 }
 
 func loadSceneConfig(path string) (SceneConfig, error) {
@@ -240,6 +241,7 @@ func loadStreetGLB(glbPath, towerGLBPath, jsonPath string) (*streetScene, error)
 		}
 	}
 
+	out.WalkGrid = buildWalkableGrid(out)
 	return out, nil
 }
 
@@ -830,4 +832,276 @@ func transformAABB(m math3d.Mat4, lmin, lmax math3d.Vec3) (math3d.Vec3, math3d.V
 		}
 	}
 	return omin, omax
+}
+
+type walkCellKey struct {
+	gx, gz int32
+}
+
+type walkTri struct {
+	p0, p1, p2 math3d.Vec3
+	minX, maxX float32
+	minZ, maxZ float32
+}
+
+type walkableGrid struct {
+	invCell float64
+	cells   map[walkCellKey][]walkTri
+}
+
+func isWalkableSurfaceMaterial(nameLower string, isTower bool) bool {
+	if isTower {
+		switch nameLower {
+		case "stack_ground", "stack_lawn", "stack_track", "stack_slabs":
+			return true
+		}
+		return false
+	}
+	switch nameLower {
+	case "ground", "road_asphalt", "lane_asphalt", "asphalt_apron",
+		"sidewalk", "promenade_paver", "plaza", "plaza_border",
+		"park_grass", "lot_pad", "concrete", "charcoal_granite",
+		"ivory_stone", "wood_warm", "ditch_slab":
+		return true
+	}
+	return strings.Contains(nameLower, "paver") || strings.Contains(nameLower, "plaza") || strings.Contains(nameLower, "sidewalk")
+}
+
+func buildWalkableGrid(sc *streetScene) *walkableGrid {
+	if sc == nil {
+		return nil
+	}
+	const cellSize = 8.0
+	const invCell = 1.0 / cellSize
+	g := &walkableGrid{
+		invCell: invCell,
+		cells:   make(map[walkCellKey][]walkTri, 2048),
+	}
+
+	for instIdx, inst := range sc.Instances {
+		if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+			continue
+		}
+		isTower := instIdx >= sc.TowerInstStart
+		c0 := math3d.Vec3{X: inst.World[0], Y: inst.World[1], Z: inst.World[2]}
+		c1 := math3d.Vec3{X: inst.World[4], Y: inst.World[5], Z: inst.World[6]}
+		c2 := math3d.Vec3{X: inst.World[8], Y: inst.World[9], Z: inst.World[10]}
+		flipWinding := c0.Cross(c1).Dot(c2) < 0
+
+		sm := &sc.Meshes[inst.MeshID]
+		for _, p := range sm.Primitives {
+			if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
+				continue
+			}
+			mat := sc.Materials[p.MaterialID]
+			if mat.AlphaMode == "BLEND" || mat.AlphaMode == "MASK" || mat.PBR.Alpha < 0.95 {
+				continue
+			}
+			nl := strings.ToLower(mat.Name)
+			if !isWalkableSurfaceMaterial(nl, isTower) {
+				continue
+			}
+			pos := p.Mesh.Positions
+			idx := p.Mesh.Indices
+			if len(pos) < 3 {
+				continue
+			}
+			triCount := len(idx) / 3
+			if len(idx) == 0 {
+				triCount = len(pos) / 3
+			}
+			for t := range triCount {
+				var i0, i1, i2 uint32
+				if len(idx) > 0 {
+					i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+				} else {
+					i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+				}
+				if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+					continue
+				}
+				if flipWinding {
+					i1, i2 = i2, i1
+				}
+				wp0 := inst.World.TransformPoint(pos[i0])
+				wp1 := inst.World.TransformPoint(pos[i1])
+				wp2 := inst.World.TransformPoint(pos[i2])
+				n := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+				nLenSq := n.LenSq()
+				if nLenSq < 1e-8 {
+					continue
+				}
+				ny := n.Y
+				if mat.DoubleSide && ny < 0 {
+					ny = -ny
+				}
+				// Keep upward-facing walkable floors, hillside streets, ramps, and stair treads (slope <= ~54 deg).
+				if ny <= 0 || ny*ny < 0.34*nLenSq {
+					continue
+				}
+				// Skip sub-12cm bevel slivers (projected XZ area < 0.015 m^2).
+				if 0.5*ny < 0.015 {
+					continue
+				}
+				minX := min(wp0.X, min(wp1.X, wp2.X))
+				maxX := max(wp0.X, max(wp1.X, wp2.X))
+				minZ := min(wp0.Z, min(wp1.Z, wp2.Z))
+				maxZ := max(wp0.Z, max(wp1.Z, wp2.Z))
+				gx0 := int32(math.Floor(float64(minX) * invCell))
+				gx1 := int32(math.Floor(float64(maxX) * invCell))
+				gz0 := int32(math.Floor(float64(minZ) * invCell))
+				gz1 := int32(math.Floor(float64(maxZ) * invCell))
+				if gx1-gx0 > 96 || gz1-gz0 > 96 {
+					continue
+				}
+				wt := walkTri{
+					p0: wp0, p1: wp1, p2: wp2,
+					minX: minX, maxX: maxX,
+					minZ: minZ, maxZ: maxZ,
+				}
+				for gz := gz0; gz <= gz1; gz++ {
+					for gx := gx0; gx <= gx1; gx++ {
+						k := walkCellKey{gx: gx, gz: gz}
+						g.cells[k] = append(g.cells[k], wt)
+					}
+				}
+			}
+		}
+	}
+	return g
+}
+
+func walkClamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func walkSmoothstep(e0, e1, x float64) float64 {
+	t := walkClamp01((x - e0) / (e1 - e0))
+	return t * t * (3 - 2*t)
+}
+
+// suzuranPromenadeCenterX matches streets/web/models.js promenadeCenterX(z).
+func suzuranPromenadeCenterX(z float64) float64 {
+	const toeZ = 136.0
+	const endZ = 598.0
+	if z <= toeZ {
+		return 0
+	}
+	u := walkClamp01((z - toeZ) / (endZ - toeZ))
+	env := walkSmoothstep(0.0, 0.14, u) * (1.0 - 0.18*walkSmoothstep(0.86, 1.0, u))
+	const amp = 17.0
+	const freq = 1.84
+	const subAmp = 2.4
+	sCurve := -amp*math.Sin(u*math.Pi*freq)*(1.0-0.22*u) + subAmp*math.Sin(u*math.Pi*(freq*0.5))
+	return env * sCurve
+}
+
+// suzuranFallbackGroundY matches streets/web/models.js groundHeightAt(x, z) so camera walking
+// sits accurately on the hillside street even before the GLB finishes parsing or outside road meshes.
+func suzuranFallbackGroundY(x, z float64) float32 {
+	const toeZ = 136.0
+	const crestZ = 588.0
+	const peakY = 54.0
+	if z <= toeZ {
+		if x > -150 && x < 150 && z > -115 && z < 135 {
+			return 0.14
+		}
+		return 0.02
+	}
+	var hz float64
+	if z <= crestZ {
+		u := walkClamp01((z - toeZ) / (crestZ - toeZ))
+		s := u * u * (3 - 2*u)
+		profile := 0.66*math.Pow(u, 1.80) + 0.34*s
+		toe := walkSmoothstep(0.0, 0.08, u)
+		hz = peakY * profile * (0.20 + 0.80*toe)
+	} else {
+		crestSpan := math.Max(crestZ+172.0, 760.0)
+		crest := 2.4 * walkSmoothstep(crestZ, crestSpan, z)
+		southFade := 1.0 - walkSmoothstep(math.Max(1020.0, crestSpan+260.0), 2150.0, z)
+		hz = (peakY + crest) * southFade
+	}
+	absX := math.Abs(x)
+	envX := 1.0 - walkSmoothstep(575.0, 1380.0, absX)
+	var base float64
+	if hz > 1e-5 && envX > 1e-5 {
+		dProm := math.Abs(x - suzuranPromenadeCenterX(z))
+		bench := walkSmoothstep(20.0, 48.0, dProm)
+		flankFade := 1.0 - walkSmoothstep(610.0, 960.0, absX)
+		zRamp := walkSmoothstep(toeZ, toeZ+92.0, z)
+		undul := bench * flankFade * zRamp * (2.2*math.Cos(x*0.0052) + 1.25*math.Sin(x*0.0125+z*0.0075))
+		base = math.Max(0, (hz+undul)*envX)
+	}
+	dProm := math.Abs(x - suzuranPromenadeCenterX(z))
+	if z <= 602.0 && dProm < 7.60 {
+		if dProm > 4.8 {
+			return float32(base + 0.22)
+		}
+		return float32(base + 0.13)
+	}
+	return float32(base + 0.08)
+}
+
+// sampleGroundHeight returns the walkable floor elevation (metres, excluding eye height) at (x, z),
+// climbing curbs/stairs/ramps up to +1.25 m above footY while ignoring overhead roofs and bridges.
+func sampleGroundHeight(sc *streetScene, x, z, footY float32, flying bool) float32 {
+	baseY := suzuranFallbackGroundY(float64(x), float64(z))
+	if sc == nil || sc.WalkGrid == nil {
+		return baseY
+	}
+	g := sc.WalkGrid
+	k := walkCellKey{
+		gx: int32(math.Floor(float64(x) * g.invCell)),
+		gz: int32(math.Floor(float64(z) * g.invCell)),
+	}
+	tris := g.cells[k]
+	if len(tris) == 0 {
+		return baseY
+	}
+	maxStep := float32(1.25)
+	if flying {
+		maxStep = 0.35
+	}
+	maxY := footY + maxStep
+	bestY := float32(-math.MaxFloat32)
+	found := false
+	const eps = 1e-3
+	for i := range tris {
+		t := &tris[i]
+		if x < t.minX-0.02 || x > t.maxX+0.02 || z < t.minZ-0.02 || z > t.maxZ+0.02 {
+			continue
+		}
+		ax, az := t.p0.X, t.p0.Z
+		bx, bz := t.p1.X, t.p1.Z
+		cx, cz := t.p2.X, t.p2.Z
+		det := (bz-cz)*(ax-cx) + (cx-bx)*(az-cz)
+		if det > -1e-6 && det < 1e-6 {
+			continue
+		}
+		invDet := 1.0 / det
+		u := ((bz-cz)*(x-cx) + (cx-bx)*(z-cz)) * invDet
+		v := ((cz-az)*(x-cx) + (ax-cx)*(z-cz)) * invDet
+		w := 1.0 - u - v
+		if u < -eps || v < -eps || w < -eps {
+			continue
+		}
+		y := u*t.p0.Y + v*t.p1.Y + w*t.p2.Y
+		if y <= maxY && y > bestY {
+			bestY = y
+			found = true
+		}
+	}
+	if found {
+		if bestY < baseY-0.6 && baseY <= maxY {
+			return baseY
+		}
+		return bestY
+	}
+	return baseY
 }
