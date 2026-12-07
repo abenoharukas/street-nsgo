@@ -1780,7 +1780,7 @@ func (s *streetLightSystem) Update(dev *gpu.Device, atmo AtmosphereState, camPos
 	}
 
 	sliceD := float32(1.0) / s.invSliceZ
-	const wetReachZ = float32(62.0)
+	const wetReachZ = float32(22.0)
 	for sz := range streetZSliceCount {
 		z0 := s.boundsMin.Z + float32(sz)*sliceD
 		z1 := z0 + sliceD
@@ -1874,16 +1874,10 @@ fn pg_wet_noise(p: vec2<f32>) -> f32 {
 	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-fn pg_wet_fbm(p: vec2<f32>) -> f32 {
-	var v = 0.0;
-	var a = 0.5;
-	var q = p;
-	for (var k = 0; k < 4; k = k + 1) {
-		v = v + a * pg_wet_noise(q);
-		q = q * 2.03 + vec2<f32>(17.3, 9.7);
-		a = a * 0.5;
-	}
-	return v;
+fn pg_wet_fbm2(p: vec2<f32>) -> f32 {
+	let n0 = pg_wet_noise(p) * 0.6667;
+	let n1 = pg_wet_noise(p * 2.03 + vec2<f32>(17.3, 9.7)) * 0.3333;
+	return n0 + n1;
 }
 
 // Screen-space cotangent frame normal mapping (decodes tangent-space GLB normalTexture without vertex tangents).
@@ -1945,14 +1939,17 @@ fn eval_drenched_wet(
 	}
 
 	let rel_y = world_pos.y - shotengai_road_y(world_pos.z);
-	let street_lvl = 1.0 - smoothstep(2.4, 5.8, rel_y);
+	if (rel_y > 5.2) {
+		return o;
+	}
+	let street_lvl = 1.0 - smoothstep(2.4, 5.2, rel_y);
 	let wet = rain_amt * mix(0.28, 0.98, street_lvl);
 	let up = smoothstep(0.45, 0.85, geom_normal.y);
 	let flat = smoothstep(0.88, 0.97, geom_normal.y);
 
 	let scale = 6.2;
-	let macro_n = pg_wet_fbm(world_pos.xz / scale);
-	let micro_n = pg_wet_fbm(world_pos.xz / (scale * 0.35) + vec2<f32>(5.2, 1.3));
+	let macro_n = pg_wet_fbm2(world_pos.xz / scale);
+	let micro_n = pg_wet_noise(world_pos.xz / (scale * 0.35) + vec2<f32>(5.2, 1.3));
 	let sheen = clamp(macro_n * 0.68 + micro_n * 0.32, 0.0, 1.0);
 	let level = 0.36 + 0.20 * wet;
 	let pud = (1.0 - smoothstep(level - 0.08, level + 0.08, macro_n)) * flat * street_lvl;
@@ -2055,7 +2052,7 @@ fn eval_wet_point_glint(
 	width_scale: f32,
 ) -> f32 {
 	let s_fwd = dot(to_l.xz, fwd_xz);
-	if (s_fwd <= 0.25 || s_fwd >= 48.0) {
+	if (s_fwd <= 0.25 || s_fwd >= 24.0) {
 		return 0.0;
 	}
 	let r_fac = clamp((rough - 0.015) / 0.13, 0.0, 1.0);
@@ -2074,7 +2071,7 @@ fn eval_wet_point_glint(
 	}
 	let long_env = exp(-0.5 * d_elev * d_elev);
 	let lat_env = exp(-0.5 * (perp_h * perp_h) / max(sigma_h * sigma_h, 0.0008));
-	let t_z = clamp(s_fwd / 48.0, 0.0, 1.0);
+	let t_z = clamp(s_fwd / 24.0, 0.0, 1.0);
 	let one_mz = 1.0 - t_z * t_z;
 	return lat_env * long_env * (one_mz * one_mz) / (1.0 + 0.055 * s_fwd + 0.0014 * s_fwd * s_fwd);
 }
@@ -2089,14 +2086,15 @@ fn eval_street_lights(
 	damp: f32,
 	dist: f32,
 ) -> vec3<f32> {
-	if (!street_in_bounds(world_pos)) {
+	if (dist > 114.0 || abs(world_pos.x) > 105.0 || !street_in_bounds(world_pos)) {
 		return vec3<f32>(0.0, 0.0, 0.0);
 	}
 
 	let n = normalize(eff_normal);
 	let near_fade = 1.0 - smoothstep(68.0, 114.0, dist);
 	let do_diff = near_fade > 0.002;
-	let do_wet = damp > 0.08 && n.y > 0.55 && dist < 240.0;
+	// Real 3D SSR covers 0..340m reflections; limit point-emitter specular glints to near-camera (<56m) to avoid long loops.
+	let do_wet = damp > 0.08 && n.y > 0.72 && dist < 56.0;
 	if (!do_diff && !do_wet) {
 		return vec3<f32>(0.0, 0.0, 0.0);
 	}
@@ -2221,7 +2219,7 @@ fn eval_street_lights(
 }
 
 fn eval_street_glass_glow(world_pos: vec3<f32>, world_normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
-	if (!street_in_bounds(world_pos)) {
+	if (abs(world_pos.x) > 95.0 || !street_in_bounds(world_pos)) {
 		return vec3<f32>(0.0, 0.0, 0.0);
 	}
 	let max_s = max(street_lights.bounds_max.w - 1.0, 0.0);

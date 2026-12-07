@@ -627,25 +627,59 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 				}
 			}
 			matID := -1
+			matLower := ""
 			if rp.Material != nil && *rp.Material >= 0 && *rp.Material < len(doc.Materials) {
 				matID = matBase + *rp.Material
+				matLower = strings.ToLower(doc.Materials[*rp.Material].Name)
 			}
-			// Spatially chunk giant world-spanning meshes into 128m XZ cells via render3d.SplitMeshSpatialXZ
-			// so view-frustum culling drops out-of-view city blocks without inflating draw calls.
-			chunks := render3d.SplitMeshSpatialXZ(render3d.Mesh{
-				Positions: pos,
-				Normals:   nrm,
-				UVs:       uv,
-				Indices:   idx,
-			}, lmin, lmax, 128.0, 2000)
-			for _, ch := range chunks {
-				sm.Primitives = append(sm.Primitives, streetPrimitive{
-					Mesh:       ch.Mesh,
-					MaterialID: matID,
-					LocalMin:   ch.LocalMin,
-					LocalMax:   ch.LocalMax,
-				})
+			// Drop sub-centimeter offline-Cycles CAD micro-triangles on high-poly vehicles & blossoms.
+			if meshBase == 0 && len(pos) >= 3 {
+				minCrossSq := float32(0)
+				if strings.Contains(matLower, "kei_car") || strings.Contains(matLower, "car_") {
+					minCrossSq = 2.5e-5
+				} else if strings.Contains(matLower, "flower_") {
+					minCrossSq = 9.0e-6
+				}
+				if minCrossSq > 0 {
+					var triCount int
+					if len(idx) > 0 {
+						triCount = len(idx) / 3
+					} else {
+						triCount = len(pos) / 3
+					}
+					kept := make([]uint32, 0, triCount*3)
+					for t := range triCount {
+						var i0, i1, i2 uint32
+						if len(idx) > 0 {
+							i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+						} else {
+							i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+						}
+						if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+							continue
+						}
+						p0, p1, p2 := pos[i0], pos[i1], pos[i2]
+						if p1.Sub(p0).Cross(p2.Sub(p0)).LenSq() >= minCrossSq {
+							kept = append(kept, i0, i1, i2)
+						}
+					}
+					if len(kept) == 0 {
+						continue
+					}
+					idx = kept
+				}
 			}
+			sm.Primitives = append(sm.Primitives, streetPrimitive{
+				Mesh: render3d.Mesh{
+					Positions: pos,
+					Normals:   nrm,
+					UVs:       uv,
+					Indices:   idx,
+				},
+				MaterialID: matID,
+				LocalMin:   lmin,
+				LocalMax:   lmax,
+			})
 		}
 		out.Meshes[meshBase+mi] = sm
 	}
