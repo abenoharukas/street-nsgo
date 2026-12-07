@@ -54,19 +54,22 @@ type stackCurvePt struct {
 
 var (
 	stackOfficeCurve = []stackCurvePt{
-		{0.0, 0.16}, {4.5, 0.12}, {6.0, 0.0}, {16.75, 0.0}, {17.75, 0.48},
+		{0.0, 0.16}, {4.5, 0.12}, {6.3, 0.0}, {16.6, 0.0}, {17.5, 0.40},
 		{18.75, 0.63}, {20.5, 0.48}, {22.5, 0.36}, {23.5, 0.20}, {24.0, 0.16},
 	}
 	stackApartmentCurve = []stackCurvePt{
-		{0.0, 0.20}, {2.0, 0.12}, {5.25, 0.15}, {6.25, 0.0}, {17.0, 0.0},
-		{18.0, 0.35}, {18.75, 0.50}, {21.0, 0.56}, {22.5, 0.44}, {23.5, 0.28}, {24.0, 0.20},
+		{0.0, 0.20}, {2.0, 0.12}, {5.25, 0.15}, {6.35, 0.0}, {16.65, 0.0},
+		{17.5, 0.30}, {18.0, 0.42}, {18.75, 0.52}, {21.0, 0.56}, {22.5, 0.44}, {23.5, 0.28}, {24.0, 0.20},
 	}
 	stackMallCurve = []stackCurvePt{
-		{0.0, 0.20}, {5.25, 0.15}, {6.25, 0.0}, {16.75, 0.0}, {18.0, 0.85},
+		{0.0, 0.20}, {5.25, 0.15}, {6.35, 0.0}, {16.6, 0.0}, {17.5, 0.62}, {18.0, 0.85},
 		{18.75, 1.0}, {22.0, 1.0}, {22.5, 0.85}, {23.5, 0.25}, {24.0, 0.20},
 	}
 	stackGardenCurve = []stackCurvePt{
-		{0.0, 1.0}, {5.25, 1.0}, {6.0, 0.0}, {17.0, 0.0}, {18.0, 1.0}, {24.0, 1.0},
+		{0.0, 1.0}, {5.4, 1.0}, {6.45, 0.0}, {16.55, 0.0}, {17.5, 0.82}, {18.0, 1.0}, {24.0, 1.0},
+	}
+	stackVoidCurve = []stackCurvePt{
+		{0.0, 0.95}, {5.5, 0.90}, {6.15, 0.42}, {6.65, 0.0}, {16.45, 0.0}, {17.5, 0.88}, {18.1, 1.0}, {24.0, 0.95},
 	}
 )
 
@@ -134,23 +137,26 @@ func stackLampIntensity(matName string, hour, sunUpFactor float64) (float64, boo
 	if strings.HasPrefix(matName, "Stack_Mall_Glow") {
 		return sampleStackCurve(stackMallCurve, hour) * 2.0, true
 	}
+	if strings.HasPrefix(matName, "Stack_Void_Portal") {
+		return sampleStackCurve(stackVoidCurve, hour) * 0.62, true
+	}
 	if strings.HasPrefix(matName, "Stack_Light_Warm") {
 		return sampleStackCurve(stackGardenCurve, hour) * 3.2, true
 	}
 	if matName == "Stack_Ceiling_Slab" {
-		// Keep cream ceiling bounce only in daylight; at night unlit floors stay dark so lit suites pop.
-		return 0.32 * sunUpFactor, true
+		// Passive matte ceiling slab; continuous daylight/twilight sky-bounce is evaluated analytically in WGSL.
+		return 0, true
 	}
 	return 0, false
 }
 
 const (
 	stackYSliceCount     = 64
-	maxStackSliceIndices = 2048 // packed into 512 vec4<u32>
-	maxStackPerSlice     = 32   // 64 * 32 = 2048 max index slots
-	maxStackGPULights    = 512
+	maxStackSliceIndices = 3072 // packed into 768 vec4<u32>
+	maxStackPerSlice     = 48   // 64 * 48 = 3072 max index slots (zero slice starvation)
+	maxStackGPULights    = 768
 
-	// StackLightUniformSize is the exact 16-byte-aligned size of StackLightUniform in WGSL (43,056 bytes < 64 KB).
+	// StackLightUniformSize is the exact 16-byte-aligned size of StackLightUniform in WGSL (63,536 bytes < 64 KB).
 	StackLightUniformSize = 48 + stackYSliceCount*16 + stackYSliceCount*16 + (maxStackSliceIndices/4)*16 + maxStackGPULights*64
 
 	stackOffSliceEnv  = 48
@@ -164,6 +170,7 @@ const (
 	stackKindApartment uint8 = 1
 	stackKindMall      uint8 = 2
 	stackKindGarden    uint8 = 3
+	stackKindVoid      uint8 = 4
 )
 
 type stackLightCluster struct {
@@ -382,9 +389,9 @@ func (s *stackLightSystem) BuildFromScene(sc *streetScene) {
 			matName := mat.Name
 			nl := strings.ToLower(matName)
 
-			isLightGeom := (isStackGroupedLight(matName) && matName != "Stack_Ceiling_Slab") ||
+			isLightGeom := matName != "Stack_Ceiling_Slab" && (isStackGroupedLight(matName) ||
 				(!strings.Contains(nl, "window") && !strings.Contains(nl, "glass") &&
-					(mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0))
+					(mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0)))
 
 			isFoliageOrProp := strings.Contains(nl, "foliage") || strings.Contains(nl, "leaf") ||
 				strings.Contains(nl, "tree") || strings.Contains(nl, "shrub") ||
@@ -697,10 +704,62 @@ func (s *stackLightSystem) BuildFromScene(sc *streetScene) {
 
 	cellScale := float32(1.0)
 	clusters := buildClusters(cellScale)
-	for len(clusters) > maxStackGPULights && cellScale < 4.0 {
-		cellScale *= 1.32
+	const reservedVoidLights = 8
+	for len(clusters) > maxStackGPULights-reservedVoidLights && cellScale < 8.0 {
+		cellScale *= 1.25
 		clusters = buildClusters(cellScale)
 	}
+
+	// Dedicated 3D atrium illumination inside The Stack's two 9-storey hollow cutout voids
+	// (VOID_LOW: X in [+2.5, +20.0], Y in [175.1, 211.1]; VOID_HIGH: X in [-20.0, -2.5], Y in [235.1, 271.1]).
+	// Centered inside each void with reach strictly < 20.0m in Z so zero halo bleeds onto the N/S outer facade,
+	// while warmly sculpting the cream ceiling soffit, 9-storey inner void curtain-wall frames, and 3D steel X-braces.
+	towerCX := float32(0.5) * (elevMin.X + elevMax.X)
+	towerCZ := float32(0.5) * (elevMin.Z + elevMax.Z)
+	voidWarmCol := math3d.Vec3{X: 1.00, Y: 0.84, Z: 0.62}
+	addVoidPortalLights := func(minX, maxX, y0, y1 float32) {
+		midX := 0.5 * (minX + maxX)
+		midY := 0.5 * (y0 + y1)
+		zMin := towerCZ - 12.6
+		zMax := towerCZ + 12.6
+		// 1. Warm architectural soffit downlight bathing the void ceiling slab & upper diagonal steel brace.
+		clusters = append(clusters, stackLightCluster{
+			matName:    "Stack_Void_Portal_Soffit",
+			kind:       stackKindVoid,
+			color:      voidWarmCol,
+			center:     math3d.Vec3{X: midX, Y: y1 - 1.2, Z: towerCZ},
+			emitMinX:   minX + 2.2,
+			emitMaxX:   maxX - 2.2,
+			emitMinZ:   zMin,
+			emitMaxZ:   zMax,
+			emitY:      y1 - 1.2,
+			yFloor:     y0 - 0.5,
+			yCeil:      y1 + 0.6,
+			ySoft:      1.8,
+			roomPadXZ:  7.2,
+			areaWeight: 1.05,
+		})
+		// 2. Central void atrium fill sculpting the 3D steel X-braces and all 9 storeys of inner void mullions/spandrels.
+		clusters = append(clusters, stackLightCluster{
+			matName:    "Stack_Void_Portal_Atrium",
+			kind:       stackKindVoid,
+			color:      voidWarmCol,
+			center:     math3d.Vec3{X: midX, Y: midY - 2.0, Z: towerCZ},
+			emitMinX:   minX + 2.2,
+			emitMaxX:   maxX - 2.2,
+			emitMinZ:   zMin,
+			emitMaxZ:   zMax,
+			emitY:      midY - 2.0,
+			yFloor:     y0 - 0.8,
+			yCeil:      y1 + 0.4,
+			ySoft:      1.8,
+			roomPadXZ:  7.2,
+			areaWeight: 0.95,
+		})
+	}
+	addVoidPortalLights(towerCX+2.5, towerCX+20.0, 175.1, 211.1)
+	addVoidPortalLights(towerCX-20.0, towerCX-2.5, 235.1, 271.1)
+
 	s.clusters = clusters
 
 	const spillMargin = 16.0
@@ -746,11 +805,13 @@ func (s *stackLightSystem) Update(dev *gpu.Device, hour float64, atmo Atmosphere
 			zoneGain := float32(0.76)
 			switch cl.kind {
 			case stackKindApartment:
-				zoneGain = 0.84
+				zoneGain = 0.86
 			case stackKindMall:
 				zoneGain = 1.05
 			case stackKindGarden:
 				zoneGain = 1.15
+			case stackKindVoid:
+				zoneGain = 0.68
 			}
 			rad := float32(rawInt) * zoneGain * cl.areaWeight
 			active = append(active, activeCand{cl: cl, radiance: rad})
@@ -890,8 +951,8 @@ struct StackLightUniform {
 	params: vec4<f32>,     // x = nightFactor, y = activeCount, z = sunUpFactor, w = enabled
 	slice_env: array<vec4<f32>, 64>,
 	slice_meta: array<vec4<u32>, 64>,
-	light_idx: array<vec4<u32>, 512>,
-	lights: array<StackGPUAreaLight, 512>,
+	light_idx: array<vec4<u32>, 768>,
+	lights: array<StackGPUAreaLight, 768>,
 }
 `
 
@@ -907,6 +968,27 @@ fn stack_in_bounds(p: vec3<f32>) -> bool {
 		p.x >= stack_lights.bounds_min.x && p.x <= stack_lights.bounds_max.x &&
 		p.y >= stack_lights.bounds_min.y && p.y <= stack_lights.bounds_max.y &&
 		p.z >= stack_lights.bounds_min.z && p.z <= stack_lights.bounds_max.z;
+}
+
+fn stack_void_portal_mask(p: vec3<f32>) -> f32 {
+	let cx = 0.5 * (stack_lights.bounds_min.x + stack_lights.bounds_max.x);
+	let cz = 0.5 * (stack_lights.bounds_min.z + stack_lights.bounds_max.z);
+	let lx = p.x - cx;
+	let z_in = 1.0 - smoothstep(17.5, 20.1, abs(p.z - cz));
+	let low_x = smoothstep(2.1, 2.9, lx) * (1.0 - smoothstep(19.6, 20.4, lx));
+	let low_y = smoothstep(174.8, 175.8, p.y) * (1.0 - smoothstep(210.4, 211.4, p.y));
+	let high_x = smoothstep(-20.4, -19.6, lx) * (1.0 - smoothstep(-2.9, -2.1, lx));
+	let high_y = smoothstep(234.8, 235.8, p.y) * (1.0 - smoothstep(270.4, 271.4, p.y));
+	return clamp(max(low_x * low_y, high_x * high_y) * z_in, 0.0, 1.0);
+}
+
+fn stack_open_deck_mask(y: f32) -> f32 {
+	let g0 = smoothstep(39.2, 41.0, y) * (1.0 - smoothstep(50.0, 52.0, y));
+	let g1 = smoothstep(109.2, 111.0, y) * (1.0 - smoothstep(123.8, 125.6, y));
+	let g2 = smoothstep(159.2, 161.0, y) * (1.0 - smoothstep(173.8, 175.6, y));
+	let g3 = smoothstep(222.2, 224.0, y) * (1.0 - smoothstep(233.8, 235.6, y));
+	let roof = smoothstep(290.2, 292.0, y);
+	return clamp(max(max(g0, g1), max(max(g2, g3), roof)), 0.0, 1.0);
 }
 
 fn eval_stack_interior_occlusion(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
@@ -944,8 +1026,49 @@ fn eval_stack_interior_occlusion(world_pos: vec3<f32>, world_normal: vec3<f32>) 
 	}
 	let inside_t = smoothstep(0.42, 4.2, depth_in);
 	let night_f = stack_lights.params.x;
-	let min_occ = mix(0.32, 0.10, night_f);
-	return mix(1.0, min_occ, inside_t);
+	let min_occ = mix(0.46, 0.12, night_f);
+	var occ = mix(1.0, min_occ, inside_t);
+	let open_portal = max(stack_void_portal_mask(world_pos), stack_open_deck_mask(world_pos.y) * 0.85);
+	occ = mix(occ, mix(0.94, 0.74, night_f), open_portal);
+	return occ;
+}
+
+// Continuous height-seamless curtain-wall sky bounce & open-void skylight portal fill across all 302m of The Stack.
+// Replaces per-floor Stack_Ceiling_Slab area-light hacks so no floor or top block ever suffers an eviction seam.
+fn eval_stack_sky_bounce(
+	world_pos: vec3<f32>,
+	world_normal: vec3<f32>,
+	base_color: vec3<f32>,
+	metallic: f32,
+) -> vec3<f32> {
+	if (!stack_in_bounds(world_pos) || world_pos.y <= stack_lights.bounds_min.w + 1.1) {
+		return vec3<f32>(0.0, 0.0, 0.0);
+	}
+	let n = normalize(world_normal);
+	let kd = base_color * (1.0 - clamp(metallic, 0.0, 1.0));
+	let night_f = stack_lights.params.x;
+	let sun_up = stack_lights.params.z;
+
+	// Warm-ivory daylight/twilight sky-slab bounce across all 302m of The Stack (matches Dawn's clean ivory facade at Sunset too).
+	let raw_sky = atmo.hemi_sky.rgb * 0.65 + atmo.sky_horizon.rgb * 0.35;
+	let sky_luma = dot(raw_sky, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let ivory_sky = mix(raw_sky, vec3<f32>(0.96, 0.93, 0.89) * max(sky_luma, 0.24), 0.72);
+	let day_twilight = clamp(sun_up * 0.72 + (1.0 - night_f) * 0.44, 0.0, 1.0);
+
+	let ceil_f = max(-n.y, 0.0);
+	let wall_f = 1.0 - abs(n.y);
+	let room_shape = ceil_f * 0.72 + wall_f * 0.44 + max(n.y, 0.0) * 0.22;
+	var bounce = kd * ivory_sky * (room_shape * day_twilight * 0.76);
+
+	// Open North/South ventilation portals admit soft twilight skylight onto void soffit, curtain-wall frames & X-braces.
+	let void_m = stack_void_portal_mask(world_pos);
+	if (void_m > 0.002) {
+		let portal_col = mix(ivory_sky, vec3<f32>(0.94, 0.88, 0.82) * max(sky_luma, 0.20), 0.45);
+		let void_shape = 0.28 + 0.42 * ceil_f + 0.26 * wall_f;
+		let void_env = mix(0.48, 0.14, night_f);
+		bounce = bounce + kd * portal_col * (void_m * void_shape * void_env);
+	}
+	return bounce;
 }
 
 fn eval_stack_lights(
@@ -985,7 +1108,7 @@ fn eval_stack_lights(
 	var acc = vec3<f32>(0.0, 0.0, 0.0);
 	var k: u32 = idx_start;
 
-	for (var step: u32 = 0u; step < 32u; step = step + 1u) {
+	for (var step: u32 = 0u; step < 48u; step = step + 1u) {
 		if (k >= idx_end) {
 			break;
 		}
@@ -1007,6 +1130,8 @@ fn eval_stack_lights(
 			let pad = Lgt.box_min.w;
 
 			if (horiz_d2 < pad * pad) {
+				let kind = Lgt.color_kind.w;
+				let is_void = kind >= 3.5;
 				let mask_bot = smoothstep(y_floor - y_soft, y_floor + y_soft * 0.65, world_pos.y);
 				let mask_top = 1.0 - smoothstep(y_ceil - y_soft * 0.45, y_ceil + y_soft, world_pos.y);
 				let slab_mask = mask_bot * mask_top;
@@ -1016,22 +1141,23 @@ fn eval_stack_lights(
 				let one_m = 1.0 - t_rad * t_rad;
 				let horiz_win = one_m * one_m;
 
-				let q_pos = vec3<f32>(qx, Lgt.pos_rad.y, qz);
-				let to_l = q_pos - world_pos;
+				let q_emit = vec3<f32>(qx, Lgt.pos_rad.y, qz);
+				let to_l = q_emit - world_pos;
 				let d3_sq = dot(to_l, to_l);
 				let inv_d3 = 1.0 / sqrt(max(d3_sq, 0.36));
 				let l_dir = to_l * inv_d3;
-				let phys_atten = 1.0 / (1.0 + 0.10 * d3_sq);
+				let decay_k = select(0.10, 0.012, is_void);
+				let phys_atten = 1.0 / (1.0 + decay_k * d3_sq);
 				let atten = slab_mask * horiz_win * phys_atten;
 
-				let kind = Lgt.color_kind.w;
-				let wrap_w = select(0.38, 0.54, kind >= 2.5);
+				let wrap_w = select(select(0.38, 0.54, kind >= 2.5), 0.65, is_void);
 				let ndotl_wrap = clamp((dot(n, l_dir) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0);
-				let direct_diff = kd_color * (ndotl_wrap * 0.74);
+				let direct_diff = kd_color * (ndotl_wrap * select(0.74, 0.56, is_void));
 
 				let ceil_up = max(-n.y, 0.0);
 				let wall_side = 1.0 - abs(n.y);
-				let cavity_w = select(ceil_up * 0.64 + wall_side * 0.25, ceil_up * 0.44 + wall_side * 0.32, kind >= 1.5);
+				let base_cav = select(ceil_up * 0.64 + wall_side * 0.25, ceil_up * 0.44 + wall_side * 0.32, kind >= 1.5);
+				let cavity_w = select(base_cav, ceil_up * 0.46 + wall_side * 0.30 + max(n.y, 0.0) * 0.22, is_void);
 				let cavity_bounce = kd_color * (cavity_w * horiz_win);
 
 				let t_ray = clamp(dot(Lgt.pos_rad.xyz - world_pos, refl_dir), 0.0, 18.0);
@@ -1074,7 +1200,7 @@ fn eval_stack_glass_scatter(world_pos: vec3<f32>, world_normal: vec3<f32>, view_
 	var glow = vec3<f32>(0.0, 0.0, 0.0);
 	var k: u32 = idx_start;
 
-	for (var step: u32 = 0u; step < 32u; step = step + 1u) {
+	for (var step: u32 = 0u; step < 48u; step = step + 1u) {
 		if (k >= idx_end) {
 			break;
 		}
@@ -1098,7 +1224,8 @@ fn eval_stack_glass_scatter(world_pos: vec3<f32>, world_normal: vec3<f32>, view_
 				let mask_top = 1.0 - smoothstep(y_ceil - y_soft * 0.45, y_ceil + y_soft, world_pos.y);
 				let t_rad = clamp(sqrt(horiz_d2) / max(pad, 0.25), 0.0, 1.0);
 				let one_m = 1.0 - t_rad * t_rad;
-				let w = mask_bot * mask_top * one_m * one_m / (1.0 + 0.08 * horiz_d2);
+				let falloff_k = select(0.08, 0.015, Lgt.color_kind.w >= 3.5);
+				let w = mask_bot * mask_top * one_m * one_m / (1.0 + falloff_k * horiz_d2);
 				glow = glow + Lgt.color_kind.rgb * (w * 0.14 * rim);
 			}
 		}
@@ -1457,8 +1584,11 @@ func (s *streetLightSystem) BuildFromScene(sc *streetScene) {
 
 		nodes := make([]streetLightNode, 0, len(sc.Config.Points)+len(keys)+len(glassKeys))
 
-		// 1. All configured Shotengai streetlamps.
+		// 1. All configured Shotengai streetlamps (exclude distant high-altitude Stack atrium lights).
 		for _, p := range sc.Config.Points {
+			if p.Distance > 150.0 || (p.Pos[2] < 85.0 && p.Pos[1] > 40.0) {
+				continue
+			}
 			col := parseHexRGB(p.Color, math3d.Vec3{X: 1.0, Y: 0.74, Z: 0.40})
 			rng := p.Distance
 			if rng < 22.0 {
@@ -1923,6 +2053,7 @@ fn eval_drenched_wet(
 	base_rough: f32,
 	base_metal: f32,
 	dist: f32,
+	is_ground: f32,
 ) -> DrenchedWetResult {
 	var o: DrenchedWetResult;
 	o.base = base_color;
@@ -1938,11 +2069,16 @@ fn eval_drenched_wet(
 		return o;
 	}
 
-	let rel_y = world_pos.y - shotengai_road_y(world_pos.z);
-	if (rel_y > 5.2) {
-		return o;
+	var street_lvl = 0.0;
+	if (is_ground > 0.5) {
+		street_lvl = 1.0;
+	} else {
+		let rel_y = world_pos.y - shotengai_road_y(world_pos.z);
+		if (rel_y > 5.2) {
+			return o;
+		}
+		street_lvl = 1.0 - smoothstep(2.4, 5.2, rel_y);
 	}
-	let street_lvl = 1.0 - smoothstep(2.4, 5.2, rel_y);
 	let wet = rain_amt * mix(0.28, 0.98, street_lvl);
 	let up = smoothstep(0.45, 0.85, geom_normal.y);
 	let flat = smoothstep(0.88, 0.97, geom_normal.y);

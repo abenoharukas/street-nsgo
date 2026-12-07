@@ -108,15 +108,16 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 		mapped_n = eval_cotangent_normal(geom_n, dp1, dp2, duv1, duv2, norm_sample, 0.48);
 	}
 
-	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, base_color, mat_rough, mat_metal, dist);
+	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, base_color, mat_rough, mat_metal, dist, pbr_draw.pbr_params.z);
 	let eff_base = dw.base;
 	let eff_normal = dw.normal;
 	let eff_rough = dw.roughness;
 	let eff_metal = dw.metallic;
 
 	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	let v_depth = csm_view_depth(in.world_pos);
 	var shadow_vis = 1.0;
-	if (dist < 280.0 && night_t < 0.88) {
+	if (v_depth > 0.0 && v_depth < csm.light_dir.w && night_t < 0.88) {
 		shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
 	}
 	let stack_occ = eval_stack_interior_occlusion(in.world_pos, in.world_normal);
@@ -148,6 +149,11 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 		eff_base,
 		eff_metal,
 		eff_rough,
+	) + eval_stack_sky_bounce(
+		in.world_pos,
+		mapped_n,
+		eff_base,
+		eff_metal,
 	);
 	let street_lit = eval_street_lights(
 		in.world_pos,
@@ -221,21 +227,30 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 	let dist = length(to_eye);
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
 	let night_t_alpha = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	let v_depth_alpha = csm_view_depth(in.world_pos);
 	var shadow_vis = 1.0;
-	if (dist < 180.0 && night_t_alpha < 0.88) {
+	if (v_depth_alpha > 0.0 && v_depth_alpha < csm.light_dir.w && night_t_alpha < 0.88) {
 		shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
 	}
 
-	let glass_scatter = eval_stack_glass_scatter(in.world_pos, in.world_normal, view_dir) +
+	// Keep inner void curtain-wall glazing transparent (no diffuse white milk-wash) so all 9 storeys
+	// of mullions, transoms, spandrels, warm rooms & ceiling soffits read crisply inside the cutouts.
+	let glass_void_keep = 1.0 - stack_void_portal_mask(in.world_pos) * 0.88;
+	let glass_scatter = eval_stack_glass_scatter(in.world_pos, in.world_normal, view_dir) * glass_void_keep +
 		eval_street_glass_glow(in.world_pos, in.world_normal, view_dir);
-	let stack_glass_lit = eval_stack_lights(
+	let stack_glass_lit = (eval_stack_lights(
 		in.world_pos,
 		in.world_normal,
 		view_dir,
 		base_color,
 		pbr_draw.pbr_params.x,
 		pbr_draw.pbr_params.y,
-	) * 0.45;
+	) + eval_stack_sky_bounce(
+		in.world_pos,
+		in.world_normal,
+		base_color,
+		pbr_draw.pbr_params.x,
+	)) * (0.45 * glass_void_keep);
 	let street_glass_lit = eval_street_lights(
 		in.world_pos,
 		in.world_normal,
@@ -375,7 +390,10 @@ fn fs_lantern(in: VertexOut) -> @location(0) vec4<f32> {
 }
 `
 
-// streetSSRDepthWGSL renders a fast half-resolution world-space position-only scene depth buffer for wet-road SSR.
+// streetSSRDepthWGSL renders half-resolution world-space position-only scene depth buffers for wet-road SSR:
+//   - vs_ssr_depth: merged raymarch depth (excludes road ribbons so grazing rays never self-intersect)
+//   - vs_ssr_occ_depth: exact batched-mesh foreground occlusion depth with +0.00025*w bias so every visible
+//     road/sidewalk triangle passes 100% cleanly against itself while poles/curbs/lanterns/walls occlude cleanly!
 var streetSSRDepthWGSL = render3d.CameraWGSL + `
 struct DepthVertexIn {
 	@location(0) pos: vec3<f32>,
@@ -385,9 +403,23 @@ struct DepthVertexIn {
 
 @vertex
 fn vs_ssr_depth(in: DepthVertexIn) -> @builtin(position) vec4<f32> {
-	var c = camera.view_proj * vec4<f32>(in.pos, 1.0);
-	c.z = min(c.z + 0.00005 * c.w, c.w);
-	return c;
+	return camera.view_proj * vec4<f32>(in.pos, 1.0);
+}
+
+struct OccDepthVertexIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) mat_id: f32,
+}
+
+@vertex
+fn vs_ssr_occ_depth(in: OccDepthVertexIn) -> @builtin(position) vec4<f32> {
+	let to_p = in.pos - camera.eye.xyz;
+	let d = length(to_p);
+	let dir = select(vec3<f32>(0.0, 0.0, -1.0), to_p / d, d > 0.001);
+	let pushed = in.pos + dir * 0.16;
+	return camera.view_proj * vec4<f32>(pushed, 1.0);
 }
 `
 
@@ -482,13 +514,95 @@ fn sample_ssr_aniso(uv: vec2<f32>, rough: f32, hit_t: f32, jitter: f32) -> vec3<
 	return acc / max(wsum, 0.001);
 }
 
+// Analytic 3D world-space continuation for reflection rays that exit the camera's screen frustum
+// (e.g. foreground road/sidewalk rays pointing up at overhead lanterns, 2F windows, signs, facades & wet sky).
+fn eval_offscreen_wet_refl(world_pos: vec3<f32>, refl: vec3<f32>, rough: f32, sky_srgb: vec3<f32>) -> vec3<f32> {
+	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	// Wet overcast sky sheen so horizontal puddles glisten against darker damp stone joints even under open sky.
+	var bg_srgb = sky_srgb * 1.12 + vec3<f32>(0.026, 0.034, 0.052) * clamp(atmo.params.z, 0.5, 1.4);
+
+	// Smoothly attenuated Shotengai left/right building corridor wall proxy (zero hard distance or angle cutoffs!).
+	let corr_x = 1.0 - smoothstep(11.0, 16.5, abs(world_pos.x));
+	let corr_z = smoothstep(70.0, 105.0, world_pos.z) * (1.0 - smoothstep(485.0, 525.0, world_pos.z));
+	let rx_fade = smoothstep(0.04, 0.20, abs(refl.x));
+	let corr_w = corr_x * corr_z * rx_fade;
+	if (corr_w > 0.005) {
+		let wall_x = select(-11.5, 11.5, refl.x > 0.0);
+		let t_wall = (wall_x - world_pos.x) / select(-max(abs(refl.x), 0.001), max(abs(refl.x), 0.001), refl.x > 0.0);
+		if (t_wall > 0.4 && t_wall < 44.0) {
+			let t_fade = smoothstep(0.4, 3.2, t_wall) * (1.0 - smoothstep(18.0, 44.0, t_wall));
+			let wpos = world_pos + refl * t_wall;
+			let wh = wpos.y - shotengai_road_y(wpos.z);
+			let h_fade = smoothstep(-2.0, 0.8, wh) * (1.0 - smoothstep(11.0, 16.5, wh));
+			let wall_hit = corr_w * t_fade * h_fade;
+			if (wall_hit > 0.005) {
+				let wall_night = wet_srgb_encode(aces_tonemap(vec3<f32>(0.15, 0.12, 0.10) * atmo.params.z));
+				let wall_day = sky_srgb * 0.64;
+				let wall_srgb = mix(wall_day, wall_night, night_t);
+				bg_srgb = mix(bg_srgb, wall_srgb, wall_hit * 0.72);
+			}
+		}
+	}
+
+	if (night_t <= 0.01 || !street_in_bounds(world_pos)) {
+		return bg_srgb;
+	}
+
+	// Query nearby 3D world-space street lights (lamps, lanterns, lit 2F/3F windows, 1F shopfronts, glowing signs)
+	// along the exact 3D reflection ray cone so off-screen overhead lights keep reflecting seamlessly!
+	let probe_z = world_pos.z + refl.z * 9.0;
+	let max_s = max(street_lights.bounds_max.w - 1.0, 0.0);
+	let sz = u32(clamp((probe_z - street_lights.bounds_min.z) * street_lights.bounds_min.w, 0.0, max_s));
+	let meta = street_lights.slice_meta[sz];
+	let idx_start = meta.z;
+	let idx_end = meta.w;
+	if (idx_end <= idx_start) {
+		return bg_srgb;
+	}
+
+	var light_lin = vec3<f32>(0.0, 0.0, 0.0);
+	var k: u32 = idx_start;
+	for (var step: u32 = 0u; step < 192u; step = step + 1u) {
+		if (k >= idx_end) {
+			break;
+		}
+		let Lgt = street_lights.lights[k];
+		let to_l = Lgt.pos_rad.xyz - world_pos;
+		let t_proj = dot(to_l, refl);
+		if (t_proj > 0.4 && t_proj < 42.0) {
+			let t_env = smoothstep(0.4, 1.6, t_proj) * (1.0 - smoothstep(28.0, 42.0, t_proj));
+			let delta = to_l - refl * t_proj;
+			let kind_w = Lgt.color_kind.w;
+			let is_lamp_or_lantern = kind_w < 1.5;
+			let is_shop = kind_w > 2.5 && kind_w < 3.5;
+			let em_r = select(select(0.95, 1.55, is_shop), 0.42, is_lamp_or_lantern);
+			let sigma_lat = 0.24 + t_proj * (0.042 + rough * 0.20);
+			let sigma_vert = 0.48 + t_proj * (0.13 + rough * 0.52);
+			let u_lat = max(length(delta.xz) - em_r * 0.45, 0.0) / sigma_lat;
+			let u_vert = max(abs(delta.y) - em_r * 0.65, 0.0) / sigma_vert;
+			if (u_lat < 2.8 && u_vert < 2.8) {
+				let w = t_env * exp(-0.5 * (u_lat * u_lat + u_vert * u_vert)) / (1.0 + 0.04 * t_proj);
+				let gain = select(select(0.52, 0.42, is_shop), 0.85, is_lamp_or_lantern);
+				light_lin = light_lin + Lgt.color_kind.rgb * (w * gain);
+			}
+		}
+		k = k + 1u;
+	}
+
+	let light_luma = dot(light_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let soft_lin = light_lin / (1.0 + light_luma * 0.28);
+	let light_srgb = wet_srgb_encode(aces_tonemap(soft_lin * atmo.params.z * 0.95));
+	return min(bg_srgb + light_srgb, vec3<f32>(1.38, 1.38, 1.38));
+}
+
 @fragment
 fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 	let pbr_draw = mat_palette.entries[min(u32(in.mat_id + 0.5), 1023u)];
 	let geom_n = normalize(in.world_normal);
-	if (geom_n.y < 0.92) {
+	if (geom_n.y < 0.90) {
 		discard;
 	}
+	let slope_w = smoothstep(0.90, 0.95, geom_n.y);
 	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
 	let dist = length(to_eye);
 	if (dist > 340.0) {
@@ -505,7 +619,7 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 	let mat_rough = clamp(pbr_draw.pbr_params.y * mr_sample.g, 0.04, 1.0);
 	let mat_metal = clamp(pbr_draw.pbr_params.x * mr_sample.b, 0.0, 1.0);
 
-	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, vec3<f32>(0.5), mat_rough, mat_metal, dist);
+	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, vec3<f32>(0.5), mat_rough, mat_metal, dist, 1.0);
 	if (dw.damp <= 0.02) {
 		discard;
 	}
@@ -531,6 +645,7 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 	var hit_t: f32 = 40.0;
 	var last_in_uv = vec2<f32>(0.5, 0.2);
 	var had_in_uv = false;
+	var exited_screen = false;
 
 	for (var i: i32 = 0; i < 24; i = i + 1) {
 		if (t > 440.0) {
@@ -539,22 +654,24 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 		let spos = ray_orig + refl * t;
 		let clip = camera.view_proj * vec4<f32>(spos, 1.0);
 		if (clip.w <= 1.02) {
+			exited_screen = true;
 			break;
 		}
 		let ndc = clip.xyz / clip.w;
 		let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 		if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+			exited_screen = true;
 			break;
 		}
 		last_in_uv = suv;
 		had_in_uv = true;
 
 		let sd = textureSampleLevel(ssr_depth_tex, ssr_point_samp, suv, 0);
-		if (sd < 0.9999 && ndc.z >= sd) {
+		if (t >= 1.45 && (t >= 3.2 || refl.y * t >= 0.42) && sd < 0.9999 && ndc.z >= sd) {
 			let scene_z = ssr_linear_z(sd);
 			let diff = clip.w - scene_z;
-			let tol = max(7.5, step_len * 2.8);
-			if (diff >= -0.20 && diff <= tol) {
+			let tol = clamp(step_len * 2.15, 0.45, 5.8);
+			if (diff >= 0.04 && diff <= tol) {
 				var lo = prev_t;
 				var hi = t;
 				var best_uv = suv;
@@ -603,26 +720,39 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 	var refl_col = sky_srgb;
 	if (hit) {
 		let ssr_col = sample_ssr_aniso(hit_uv, dw.roughness, hit_t, ign);
-		let ex = smoothstep(0.0, 0.03, hit_uv.x) * (1.0 - smoothstep(0.97, 1.0, hit_uv.x));
-		let ey = smoothstep(0.0, 0.06, hit_uv.y) * (1.0 - smoothstep(0.96, 1.0, hit_uv.y));
+		let ex = smoothstep(0.0, 0.05, hit_uv.x) * (1.0 - smoothstep(0.95, 1.0, hit_uv.x));
+		let ey = smoothstep(0.0, 0.10, hit_uv.y) * (1.0 - smoothstep(0.94, 1.0, hit_uv.y));
 		let edge_w = ex * ey;
-		refl_col = mix(sky_srgb * 0.35, ssr_col, edge_w);
-	} else if (had_in_uv) {
-		let ex = smoothstep(0.0, 0.05, last_in_uv.x) * (1.0 - smoothstep(0.95, 1.0, last_in_uv.x));
-		let ey = smoothstep(0.0, 0.08, last_in_uv.y) * (1.0 - smoothstep(0.94, 1.0, last_in_uv.y));
-		let far_col = sample_ssr_aniso(last_in_uv, dw.roughness, 95.0, ign);
-		refl_col = mix(sky_srgb * 0.65, far_col, ex * ey);
+		if (edge_w >= 0.99) {
+			refl_col = ssr_col;
+		} else {
+			let off_col = eval_offscreen_wet_refl(in.world_pos, refl, dw.roughness, sky_srgb);
+			refl_col = mix(off_col, ssr_col, edge_w);
+		}
+	} else {
+		var off_col = eval_offscreen_wet_refl(in.world_pos, refl, dw.roughness, sky_srgb);
+		if (had_in_uv && !exited_screen) {
+			let far_t = smoothstep(75.0, 195.0, t);
+			let ex = smoothstep(0.0, 0.08, last_in_uv.x) * (1.0 - smoothstep(0.92, 1.0, last_in_uv.x));
+			let ey = smoothstep(0.0, 0.14, last_in_uv.y) * (1.0 - smoothstep(0.90, 1.0, last_in_uv.y));
+			let far_col = sample_ssr_aniso(last_in_uv, max(dw.roughness, 0.11), 95.0, ign);
+			off_col = mix(off_col, far_col, far_t * ex * ey * 0.72);
+		}
+		refl_col = off_col;
 	}
 
-	let dist_atten = 1.0 - smoothstep(220.0, 340.0, dist);
+	let dist_atten = (1.0 - smoothstep(220.0, 340.0, dist)) * slope_w;
 	let ndotv = clamp(dot(wet_n, view_dir), 0.001, 1.0);
 	let omv = 1.0 - ndotv;
-	let omv4 = omv * omv * omv * omv;
+	let omv3 = omv * omv * omv;
+	let omv4 = omv3 * omv;
 	// Thin dielectric water-film Fresnel: keeps granite stone paver texture visible in foreground
-	// while bright blurred lantern/lamp/window reflections gleam on top, rising to glossy sheen in distance.
+	// while standing puddles & wet paver tops keep continuous water sheen all the way to the camera's feet.
 	let refl_luma = dot(refl_col, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let bright_lift = smoothstep(0.42, 1.20, refl_luma) * 0.28;
-	let base_fres = mix(0.072, 0.58, omv4) * mix(0.58, 0.96, dw.puddle);
+	let bright_lift = smoothstep(0.32, 1.12, refl_luma) * 0.30;
+	let paver_fres = mix(0.095, 0.58, omv4) * 0.62;
+	let puddle_fres = mix(0.20, 0.64, omv3) * 0.96;
+	let base_fres = mix(paver_fres, puddle_fres, dw.puddle);
 	let coat_fres = clamp((base_fres + bright_lift * mix(0.60, 1.0, dw.puddle)) * dw.damp * dist_atten, 0.0, 0.76);
 	let clamped_refl = min(refl_col, vec3<f32>(1.40, 1.40, 1.40));
 	// Premultiplied output for bilinear half-res -> full-res upsampling.
@@ -750,24 +880,26 @@ type Renderer struct {
 	cx  *core.Scope
 	dev *gpu.Device
 
-	camBuf       *render3d.CameraBuffer
-	lights       *render3d.GPULightBuffer
-	skyDome      *SkyDome
-	csm          *render3d.CascadedShadowMap
-	csmCfg       render3d.CSMConfig
-	msaa         *render3d.MSAATarget
-	post         *render3d.PostStack3D
-	drawLayout   *gpu.BindGroupLayout
-	texLayout    *gpu.BindGroupLayout
-	pipe         *gpu.Pipeline
-	pipeDouble   *gpu.Pipeline
-	maskPipe     *gpu.Pipeline
-	lanternPipe  *gpu.Pipeline
-	alphaPipe    *gpu.Pipeline
-	blendPipe    *gpu.Pipeline
-	ssrDepthPipe *gpu.Pipeline
-	wetCoatPipe  *gpu.Pipeline
-	wetCompPipe  *gpu.Pipeline
+	camBuf              *render3d.CameraBuffer
+	lights              *render3d.GPULightBuffer
+	skyDome             *SkyDome
+	csm                 *render3d.CascadedShadowMap
+	csmCfg              render3d.CSMConfig
+	msaa                *render3d.MSAATarget
+	post                *render3d.PostStack3D
+	drawLayout          *gpu.BindGroupLayout
+	texLayout           *gpu.BindGroupLayout
+	pipe                *gpu.Pipeline
+	pipeDouble          *gpu.Pipeline
+	maskPipe            *gpu.Pipeline
+	lanternPipe         *gpu.Pipeline
+	alphaPipe           *gpu.Pipeline
+	blendPipe           *gpu.Pipeline
+	ssrDepthPipe        *gpu.Pipeline
+	ssrOccDepthPipe     *gpu.Pipeline
+	ssrOccDepthBackPipe *gpu.Pipeline
+	wetCoatPipe         *gpu.Pipeline
+	wetCompPipe         *gpu.Pipeline
 
 	sampler        *render3d.GPUSampler
 	whiteTex       *render3d.GPUTexture
@@ -789,8 +921,7 @@ type Renderer struct {
 	ssrW          uint32
 	ssrH          uint32
 	ssrDepthReady bool
-	lastSSRPos    math3d.Vec3
-	lastSSRFwd    math3d.Vec3
+	lastSSRVP     math3d.Mat4
 
 	// Cached frustum + Hi-Z occlusion draw lists so stationary camera takes 0.00ms CPU culling.
 	visCacheReady  bool
@@ -969,7 +1100,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	r.csmCfg.CascadeCount = 3
 	r.csmCfg.Resolution = 1024
 	r.csmCfg.SplitLambda = 0.78
-	r.csmCfg.MaxShadowDistance = 280
+	r.csmCfg.MaxShadowDistance = 320
+	r.csmCfg.CascadeBlendRange = 0.14
 	r.csmCfg.DepthBias = 0.0022
 	r.csmCfg.NormalBias = 0.10
 	r.csmCfg.CasterPadding = 120
@@ -1322,6 +1454,44 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("create ssr depth pipeline: %w", err)
 	}
+	r.ssrOccDepthPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.ssr_occ_depth_pipe",
+		Layouts:       []*gpu.BindGroupLayout{r.camBuf.Layout()},
+		Vertex:        gpu.ShaderStage{Module: ssrDepthMod, EntryPoint: "vs_ssr_occ_depth"},
+		VertexBuffers: []gpu.VertexBufferLayout{batchedVertexLayout()},
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       gpu.FormatDepth32Float,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create ssr occ depth pipeline: %w", err)
+	}
+	r.ssrOccDepthBackPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.ssr_occ_depth_back_pipe",
+		Layouts:       []*gpu.BindGroupLayout{r.camBuf.Layout()},
+		Vertex:        gpu.ShaderStage{Module: ssrDepthMod, EntryPoint: "vs_ssr_occ_depth"},
+		VertexBuffers: []gpu.VertexBufferLayout{batchedVertexLayout()},
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullBack,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       gpu.FormatDepth32Float,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create ssr occ depth back pipeline: %w", err)
+	}
 
 	wetCoatMod, err := gpu.CompileWGSL(streetWetSSRShaderWGSL)
 	if err != nil {
@@ -1519,7 +1689,31 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	return 1, true
 }
 
-func (r *Renderer) writePaletteSlot(slot int, mat render3d.PBRMaterial) {
+func isWetGroundMaterial(nameLower string) bool {
+	if strings.Contains(nameLower, "grass") || strings.Contains(nameLower, "lawn") {
+		return false
+	}
+	for _, kw := range []string{"promenade_paver", "road", "lane", "asphalt", "sidewalk", "plaza", "lot_pad", "curb", "tactile", "ground", "terrain", "drain_grate"} {
+		if strings.Contains(nameLower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWetCoatSurface(nameLower string) bool {
+	if strings.Contains(nameLower, "grass") || strings.Contains(nameLower, "lawn") || strings.Contains(nameLower, "road_paint") {
+		return false
+	}
+	for _, kw := range []string{"promenade_paver", "road", "lane", "asphalt", "sidewalk", "plaza", "lot_pad"} {
+		if strings.Contains(nameLower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Renderer) writePaletteSlot(slot int, mat render3d.PBRMaterial, isGround float32) {
 	if slot < 0 || slot >= maxPaletteMaterials {
 		return
 	}
@@ -1538,7 +1732,7 @@ func (r *Renderer) writePaletteSlot(slot int, mat render3d.PBRMaterial) {
 
 	putF(off+16, mat.Metallic)
 	putF(off+20, mat.Roughness)
-	putF(off+24, 0)
+	putF(off+24, isGround)
 	putF(off+28, 0)
 
 	putF(off+32, mat.Emissive.X)
@@ -1613,14 +1807,18 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		BaseColor: math3d.Vec3{X: 0.8, Y: 0.8, Z: 0.8},
 		Alpha:     1,
 		Roughness: 0.7,
-	})
+	}, 0)
 	r.stackLights = r.stackLights[:0]
 	for mid, sm := range r.scene.Materials {
 		slot := mid + 1
 		if slot >= maxPaletteMaterials {
 			slot = maxPaletteMaterials - 1
 		}
-		r.writePaletteSlot(slot, sm.PBR)
+		isGnd := float32(0)
+		if mid < r.scene.TowerMatStart && sm.AlphaMode != "BLEND" && isWetGroundMaterial(strings.ToLower(sm.Name)) {
+			isGnd = 1.0
+		}
+		r.writePaletteSlot(slot, sm.PBR, isGnd)
 		if isStackGroupedLight(sm.Name) {
 			em, _ := stackCircuitColor(sm.Name, sm.PBR.Emissive)
 			if sm.Name == "Stack_Ceiling_Slab" {
@@ -1797,15 +1995,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					strings.Contains(nl, "shop3d") || strings.Contains(nl, "lamp")
 
 				if !isTower {
-					isWet := false
-					if (pipeKind == pipeOpaque || pipeKind == pipeDouble) && !strings.Contains(nl, "grass") && !strings.Contains(nl, "lawn") {
-						for _, kw := range []string{"promenade_paver", "road", "lane", "asphalt", "sidewalk", "plaza", "lot_pad"} {
-							if strings.Contains(nl, kw) {
-								isWet = true
-								break
-							}
-						}
-					}
+					isWet := (pipeKind == pipeOpaque || pipeKind == pipeDouble) && isWetCoatSurface(nl)
 					if isWet {
 						cat = catWetGround
 					} else if strings.Contains(nl, "flower") {
@@ -2294,13 +2484,8 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 					continue
 				}
 				nl := strings.ToLower(mat.Name)
-				if !isTower && !strings.Contains(nl, "grass") && !strings.Contains(nl, "lawn") {
-					for _, kw := range []string{"promenade_paver", "road", "lane", "asphalt", "sidewalk", "plaza", "lot_pad"} {
-						if strings.Contains(nl, kw) {
-							skipRay = true
-							break
-						}
-					}
+				if !isTower && (isWetCoatSurface(nl) || strings.Contains(nl, "road_paint") || strings.Contains(nl, "tactile") || strings.Contains(nl, "ground") || strings.Contains(nl, "terrain") || strings.Contains(nl, "drain_grate")) {
+					skipRay = true
 				}
 				if strings.Contains(nl, "flower") || strings.Contains(nl, "foliage") || strings.Contains(nl, "hedge") || strings.Contains(nl, "kei_car") || strings.Contains(nl, "car_") {
 					isHeavyProp = true
@@ -2329,15 +2514,16 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 				wp1 := inst.World.TransformPoint(pos[i1])
 				wp2 := inst.World.TransformPoint(pos[i2])
 				crossSq := wp1.Sub(wp0).Cross(wp2.Sub(wp0)).LenSq()
-				if !skipRay {
-					if !isHeavyProp && crossSq >= minRayCrossSq {
+				if !skipRay && !isHeavyProp && crossSq >= minRayCrossSq {
+					// Also skip horizontal buried roadbed slabs right under the Shotengai street so grazing SSR rays never self-hit subgrades.
+					crossVec := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+					isFlatRoadbed := !isTower &&
+						math.Abs(float64(wp0.X)) < 11.5 &&
+						float64(crossVec.Y*crossVec.Y) > 0.82*float64(crossSq) &&
+						math.Abs(float64(wp0.Y-(2.0+(wp0.Z-88.0)*0.076))) < 1.6
+					if !isFlatRoadbed {
 						addTri(rayMap, wp0, wp1, wp2)
-					} else if !isHeavyProp && wp0.X > -32.0 && wp0.X < 32.0 && wp0.Y < 52.0 {
-						// Thin foreground poles, handrails, steps in Shotengai corridor
-						addTri(occMap, wp0, wp1, wp2)
 					}
-				} else {
-					addTri(occMap, wp0, wp1, wp2)
 				}
 			}
 		}
@@ -2607,7 +2793,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				}
 				mat.Emissive = sl.baseEmissive.Scale(emScale)
 			}
-			r.writePaletteSlot(sl.paletteSlot, mat)
+			r.writePaletteSlot(sl.paletteSlot, mat, 0)
 		}
 		if r.matPaletteBuf != nil && r.matPaletteBuf.Valid() {
 			r.dev.WriteBuffer(r.matPaletteBuf, 0, r.matPaletteData[:])
@@ -2686,8 +2872,8 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	if r.uploadDone && len(r.drawables) > 0 {
 		visMoved := !r.visCacheReady ||
 			r.lastVisW != rw || r.lastVisH != rh ||
-			cam.Pos.Sub(r.lastVisPos).LenSq() > 0.0025 ||
-			camFwd.Sub(r.lastVisFwd).LenSq() > 1e-5
+			cam.Pos.Sub(r.lastVisPos).LenSq() > 1e-6 ||
+			camFwd.Sub(r.lastVisFwd).LenSq() > 1e-7
 		if visMoved {
 			tOcc0 := time.Now()
 			frustum := cam.Frustum()
@@ -2746,12 +2932,8 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 					continue
 				} else if !d.isTower && d.isEmissive && !d.isLantern && d.radius < 0.75 && d.center.Sub(eye).LenSq() > 115.0*115.0 {
 					continue
-				} else if d.isTower && !d.isEmissive && d.radius < 2.0 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.0028, 120.0) {
-					continue
-				} else if d.isTower && d.isEmissive && d.radius < 1.2 && !render3d.VisibleByScreenRatio(d.center, d.radius, eye, 0.0016, 120.0) {
-					continue
 				}
-				if occActive && !r.occ.TestAABB(math3d.AABB{Min: d.worldMin, Max: d.worldMax}, viewProj) {
+				if occActive && !d.isWetGround && !d.isTower && !r.occ.TestAABB(math3d.AABB{Min: d.worldMin, Max: d.worldMax}, viewProj) {
 					occCulled++
 					occCulledTris += d.triCount
 					continue
@@ -2806,9 +2988,8 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	if rainEnabled && r.uploadDone && len(wetGroundList) > 0 && rw > 0 && rh > 0 {
 		if r.ensureSSRTargets(rw, rh) {
 			ssrActive = true
-			camMoved := !r.ssrDepthReady ||
-				cam.Pos.Sub(r.lastSSRPos).LenSq() > 0.01 ||
-				camFwd.Sub(r.lastSSRFwd).LenSq() > 1e-5
+			curVP := cam.ViewProj()
+			camMoved := !r.ssrDepthReady || curVP != r.lastSSRVP
 			if camMoved && r.ssrDepthPipe != nil && r.ssrDepthPipe.Valid() {
 				ssrFrustum := cam.Frustum()
 				// 1. Half-res raymarch depth from merged 48m world-space cells (excludes road ribbons).
@@ -2833,7 +3014,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 					}
 					dp.End()
 				}
-				// 2. Half-res foreground occlusion depth from merged ray cells + road/corridor cells.
+				// 2. Half-res foreground occlusion depth using the exact mega-buffered scene geometry (+0.00025*w bias).
 				op := frame.BeginRenderPass(gpu.RenderPassDesc{
 					Label: "street.ssr_occ_depth",
 					DepthStencil: &gpu.DepthStencilAttachment{
@@ -2843,28 +3024,27 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 						ClearDepth:   1.0,
 					},
 				})
-				if op != nil {
-					op.SetPipeline(r.ssrDepthPipe)
-					op.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
-					for i := range r.ssrRayCells {
-						c := &r.ssrRayCells[i]
-						if !aabbInFrustum(ssrFrustum, c.worldMin, c.worldMax) {
-							continue
+				if op != nil && r.ssrOccDepthPipe != nil && r.ssrOccDepthPipe.Valid() && r.ssrOccDepthBackPipe != nil && r.ssrOccDepthBackPipe.Valid() {
+					var lastOccVB, lastOccIB *gpu.Buffer
+					if len(opaqueList) > 0 {
+						op.SetPipeline(r.ssrOccDepthBackPipe)
+						op.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+						for _, idx := range opaqueList {
+							r.drawables[idx].drawBatch(op, &lastOccVB, &lastOccIB)
 						}
-						c.mesh.Draw(op)
 					}
-					for i := range r.ssrOccExtraCells {
-						c := &r.ssrOccExtraCells[i]
-						if !aabbInFrustum(ssrFrustum, c.worldMin, c.worldMax) {
-							continue
+					op.SetPipeline(r.ssrOccDepthPipe)
+					op.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+					lastOccVB, lastOccIB = nil, nil
+					for _, list := range [][]int{doubleList, lanternList} {
+						for _, idx := range list {
+							r.drawables[idx].drawBatch(op, &lastOccVB, &lastOccIB)
 						}
-						c.mesh.Draw(op)
 					}
 					op.End()
 				}
 				r.ssrDepthReady = true
-				r.lastSSRPos = cam.Pos
-				r.lastSSRFwd = camFwd
+				r.lastSSRVP = curVP
 			}
 		}
 	}
