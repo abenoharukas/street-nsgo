@@ -16,7 +16,7 @@ import (
 // Localized Chinese labels for DefaultAtmospherePresets().
 var timePresets = []AtmospherePreset{
 	{ID: "dawn", Label: "朝霞", Hour: 6.15},
-	{ID: "day", Label: "白天", Hour: 13.5},
+	{ID: "day", Label: "白天", Hour: 12.0},
 	{ID: "dusk", Label: "晚霞", Hour: 17.5},
 	{ID: "blue", Label: "蓝调", Hour: 18.75},
 	{ID: "night", Label: "深夜", Hour: 22.5},

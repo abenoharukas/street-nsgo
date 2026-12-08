@@ -259,6 +259,21 @@ func (c *flyCamera) camera(aspect float32) scene3d.Camera {
 // Root mounts the full-window 3D street gpu.View, fly camera controls, and HUD.
 func Root(cx *core.Scope) core.Node {
 	cam := newFlyCamera()
+
+	// Screenshot-style HUD: lime accent and square controls. Colors only;
+	// set at the root so every widget in the tree picks them up.
+	theme := core.DefaultTheme().Clone()
+	for _, p := range []*core.Palette{&theme.Light, &theme.Dark} {
+		p.Accent = core.RGB(0xc8f36b)
+		p.AccentHover = core.RGB(0xd9ff8f)
+		p.AccentPressed = core.RGB(0xa9d256)
+		p.AccentText = core.RGB(0x111510)
+		p.Selection = core.RGBA(0xc8f36b, 0.28)
+		p.Focus = core.RGBA(0xc8f36b, 0.8)
+		p.SetColor("accentFill", core.RGB(0xc8f36b))
+	}
+	cx.SetTheme(theme)
+
 	hourSig := core.NewSignal(cx, 17.5)
 	exposureSig := core.NewSignal(cx, 1.02)
 	fogSig := core.NewSignal(cx, true)
@@ -319,7 +334,7 @@ func Root(cx *core.Scope) core.Node {
 	cx.OnKey("2", setHilltop)
 	cx.OnKey("0", setOverview)
 	cx.OnKey("3", func() { applyTimePreset(6.15) })
-	cx.OnKey("4", func() { applyTimePreset(13.5) })
+	cx.OnKey("4", func() { applyTimePreset(12.0) })
 	cx.OnKey("5", func() { applyTimePreset(17.5) })
 	cx.OnKey("6", func() { applyTimePreset(18.75) })
 	cx.OnKey("7", func() { applyTimePreset(22.5) })
@@ -371,11 +386,14 @@ func Root(cx *core.Scope) core.Node {
 		},
 	}
 
-	panelBg := core.RGBA(0x111722, 0.80)
-	panelBorder := core.RGBA(0xffffff, 0.14)
-	textPrimary := core.RGB(0xf1f5f9)
-	textMuted := core.RGB(0x94a3b8)
-	accentCol := core.RGB(0x60a5fa)
+	panelBg := core.RGBA(0x0d1110, 0.80)
+	panelBorder := core.RGBA(0xe9ede2, 0.16)
+	textPrimary := core.RGB(0xe9ede2)
+	textMuted := core.RGB(0x9aa79c)
+	accentCol := core.RGB(0xc8f36b)
+	// Style.CornerRadius merges with the widget default only when non-zero;
+	// core.Zero is the explicit "square" value.
+	squareBtn := core.Style{CornerRadius: core.Zero}
 
 	hud := core.View{
 		PointerEvents: core.PointerEventsBoxNone,
@@ -397,7 +415,7 @@ func Root(cx *core.Scope) core.Node {
 					Background:   panelBg,
 					BorderWidth:  1,
 					BorderColor:  panelBorder,
-					CornerRadius: 12,
+					CornerRadius: 0,
 					BorderCurve:  core.BorderCurveContinuous,
 					Gap:          4,
 				},
@@ -426,7 +444,7 @@ func Root(cx *core.Scope) core.Node {
 									}
 									return "WALK"
 								},
-								Style: core.Style{FontSize: 10, FontFamily: ui.Mono, FontWeight: core.FontWeightSemibold, Color: core.RGB(0xfbbf24)},
+								Style: core.Style{FontSize: 10, FontFamily: ui.Mono, FontWeight: core.FontWeightSemibold, Color: accentCol},
 							},
 						},
 					},
@@ -454,7 +472,7 @@ func Root(cx *core.Scope) core.Node {
 					Background:   panelBg,
 					BorderWidth:  1,
 					BorderColor:  panelBorder,
-					CornerRadius: 14,
+					CornerRadius: 0,
 					BorderCurve:  core.BorderCurveContinuous,
 					Gap:          10,
 				},
@@ -466,9 +484,9 @@ func Root(cx *core.Scope) core.Node {
 					core.View{
 						Style: core.Style{Direction: core.Row, Gap: 6},
 						Children: []core.Node{
-							ui.Button{Text: "Shotengai", Variant: ui.ButtonPrimary, Size: ui.SizeSmall, Flex: 1, OnPress: setWalk},
-							ui.Button{Text: "Hilltop", Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Flex: 1, OnPress: setHilltop},
-							ui.Button{Text: "Aerial", Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Flex: 1, OnPress: setOverview},
+							ui.Button{Text: "Shotengai", Variant: ui.ButtonPrimary, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setWalk},
+							ui.Button{Text: "Hilltop", Variant: ui.ButtonOutline, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setHilltop},
+							ui.Button{Text: "Aerial", Variant: ui.ButtonOutline, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setOverview},
 						},
 					},
 					core.View{
@@ -490,44 +508,7 @@ func Root(cx *core.Scope) core.Node {
 									},
 								},
 							},
-							core.Dynamic(func(*core.Scope) core.Node {
-								cur := hourSig.Get()
-								btn := func(p AtmospherePreset) core.Node {
-									variant := ui.ButtonSecondary
-									if math.Abs(cur-p.Hour) < 0.45 {
-										variant = ui.ButtonPrimary
-									}
-									h := p.Hour
-									return ui.Button{
-										Text:    p.Label,
-										Variant: variant,
-										Size:    ui.SizeSmall,
-										Flex:    1,
-										OnPress: func() { applyTimePreset(h) },
-									}
-								}
-								return core.View{
-									Style: core.Style{Gap: 5},
-									Children: []core.Node{
-										core.View{
-											Style:    core.Style{Direction: core.Row, Gap: 5},
-											Children: []core.Node{btn(timePresets[0]), btn(timePresets[1]), btn(timePresets[2])},
-										},
-										core.View{
-											Style:    core.Style{Direction: core.Row, Gap: 5},
-											Children: []core.Node{btn(timePresets[3]), btn(timePresets[4])},
-										},
-									},
-								}
-							}),
-							ui.Slider{
-								Label:    "Time",
-								Min:      0.0,
-								Max:      24.0,
-								Step:     0.1,
-								Value:    hourSig.Get,
-								OnChange: hourSig.Set,
-							},
+							clockDial{Hour: hourSig.Get, OnChange: applyTimePreset, Size: 216},
 						},
 					},
 					core.View{
@@ -593,7 +574,7 @@ func Root(cx *core.Scope) core.Node {
 					Background:   panelBg,
 					BorderWidth:  1,
 					BorderColor:  panelBorder,
-					CornerRadius: 10,
+					CornerRadius: 0,
 					BorderCurve:  core.BorderCurveContinuous,
 				},
 				Children: []core.Node{
@@ -615,7 +596,7 @@ func Root(cx *core.Scope) core.Node {
 			FlexGrow:   1,
 			Width:      core.Pct(100),
 			Height:     core.Pct(100),
-			Background: core.RGB(0x141b29),
+			Background: core.RGB(0x0d1110),
 		},
 		OnReady: func(dev *gpu.Device) {
 			if err := renderer.SetupCore(cx, dev); err != nil {

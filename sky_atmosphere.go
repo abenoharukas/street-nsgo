@@ -65,7 +65,7 @@ type AtmosphereState struct {
 func DefaultAtmospherePresets() []AtmospherePreset {
 	return []AtmospherePreset{
 		{ID: "dawn", Label: "Dawn", Hour: 6.15},
-		{ID: "day", Label: "Day", Hour: 13.5},
+		{ID: "day", Label: "Day", Hour: 12.0},
 		{ID: "dusk", Label: "Sunset", Hour: 17.5},
 		{ID: "blue", Label: "Blue Hour", Hour: 18.75},
 		{ID: "night", Label: "Night", Hour: 22.5},
@@ -77,18 +77,23 @@ func DefaultAtmosphereKeyframes() []AtmosphereKeyframe {
 	return []AtmosphereKeyframe{
 		{
 			Hour: 0.0, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "3c5c96", HemiGround: "242026",
+			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
 			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.12,
 		},
 		{
 			Hour: 4.75, Zenith: "0e1d44", MidSky: "243568", Horizon: "4e4872",
-			GlowColor: "c9686b", SunColor: "ff9668", HemiSky: "425482", HemiGround: "242028",
+			GlowColor: "c9686b", SunColor: "ff9668", HemiSky: "485888", HemiGround: "242634",
 			HemiIntensity: 0.34, FogColor: "2c3658", Exposure: 1.08, EnvIntensity: 0.44, GlowStrength: 0.30,
 		},
 		{
-			Hour: 6.15, Zenith: "162c72", MidSky: "9c4b7a", Horizon: "ff9254",
-			GlowColor: "ffb56b", SunColor: "ff9d52", HemiSky: "e89d8c", HemiGround: "3b2e2c",
-			HemiIntensity: 0.46, FogColor: "df9472", Exposure: 0.98, EnvIntensity: 0.54, GlowStrength: 1.0,
+			Hour: 5.4, Zenith: "112d72", MidSky: "335c9d", Horizon: "87a2c4",
+			GlowColor: "e59365", SunColor: "ffae74", HemiSky: "6e93c6", HemiGround: "2f2e33",
+			HemiIntensity: 0.40, FogColor: "6e88a8", Exposure: 1.02, EnvIntensity: 0.50, GlowStrength: 0.62,
+		},
+		{
+			Hour: 6.15, Zenith: "143885", MidSky: "4379c7", Horizon: "c2d3e8",
+			GlowColor: "ffad6e", SunColor: "ffbe82", HemiSky: "8bb2e6", HemiGround: "353132",
+			HemiIntensity: 0.46, FogColor: "9fb4cf", Exposure: 0.98, EnvIntensity: 0.54, GlowStrength: 1.0,
 		},
 		{
 			Hour: 8.25, Zenith: "093e9c", MidSky: "1e6fe0", Horizon: "85c6f8",
@@ -111,23 +116,33 @@ func DefaultAtmosphereKeyframes() []AtmosphereKeyframe {
 			HemiIntensity: 0.48, FogColor: "a8bfd9", Exposure: 0.92, EnvIntensity: 0.55, GlowStrength: 0.72,
 		},
 		{
-			Hour: 17.5, Zenith: "162566", MidSky: "c8443c", Horizon: "ff9636",
-			GlowColor: "ffb84d", SunColor: "ff782e", HemiSky: "d97e6a", HemiGround: "332420",
-			HemiIntensity: 0.44, FogColor: "d97d54", Exposure: 1.00, EnvIntensity: 0.54, GlowStrength: 1.10,
+			Hour: 17.5, Zenith: "124096", MidSky: "3b7dd4", Horizon: "b8d2ea",
+			GlowColor: "ffa852", SunColor: "ffbe73", HemiSky: "7fb0eb", HemiGround: "36302c",
+			HemiIntensity: 0.44, FogColor: "9ab4d2", Exposure: 1.00, EnvIntensity: 0.54, GlowStrength: 1.10,
 		},
 		{
-			Hour: 18.75, Zenith: "071b56", MidSky: "1444a6", Horizon: "3c76cf",
-			GlowColor: "4a7cd6", SunColor: "7aa8f5", HemiSky: "4c7ce4", HemiGround: "2c2428",
-			HemiIntensity: 0.34, FogColor: "294d8f", Exposure: 1.08, EnvIntensity: 0.48, GlowStrength: 0.08,
+			Hour: 18.25, Zenith: "0d2b68", MidSky: "2657a4", Horizon: "8aa6c0",
+			GlowColor: "f2a166", SunColor: "ffa868", HemiSky: "648fca", HemiGround: "2a2a34",
+			HemiIntensity: 0.40, FogColor: "5a6c8e", Exposure: 1.02, EnvIntensity: 0.50, GlowStrength: 0.55,
+		},
+		{
+			Hour: 18.75, Zenith: "061338", MidSky: "0f2b6b", Horizon: "24488c",
+			GlowColor: "e87842", SunColor: "ff925c", HemiSky: "446db8", HemiGround: "1e2538",
+			HemiIntensity: 0.34, FogColor: "1b3363", Exposure: 1.08, EnvIntensity: 0.48, GlowStrength: 0.08,
+		},
+		{
+			Hour: 19.5, Zenith: "08163a", MidSky: "122663", Horizon: "224177",
+			GlowColor: "7a6f82", SunColor: "b89db0", HemiSky: "47619a", HemiGround: "202334",
+			HemiIntensity: 0.32, FogColor: "1b2e56", Exposure: 1.10, EnvIntensity: 0.45, GlowStrength: 0.14,
 		},
 		{
 			Hour: 20.1, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "3c5c96", HemiGround: "242026",
+			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
 			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.14,
 		},
 		{
 			Hour: 24.0, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "3c5c96", HemiGround: "242026",
+			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
 			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.12,
 		},
 	}
@@ -170,47 +185,44 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 	}
 
 	// Solar arc: sunrise in east (+X/-Z), midday high, sunset low in west-northwest (-X/-Z).
+	// Direction and intensity blend into moonlight over twilight, so the
+	// change at sunset is continuous rather than a hard switch at -4 degrees.
 	dayT := (h - 6.0) / 12.0
 	elevDeg := math.Sin(dayT*math.Pi) * 56.0
 	azimDeg := 85.0 - dayT*205.0
 
-	var sunDir math3d.Vec3
-	var sunIntensity float32
-	var sunDisc float32
+	clampedElev := math.Max(elevDeg, 3.0)
+	el := clampedElev * math.Pi / 180.0
+	az := azimDeg * math.Pi / 180.0
+	sunDir := math3d.Vec3{
+		X: float32(math.Cos(el) * math.Sin(az)),
+		Y: float32(math.Sin(el)),
+		Z: float32(-math.Cos(el) * math.Cos(az)),
+	}.Norm()
 
-	if elevDeg > -4.0 {
-		clampedElev := math.Max(elevDeg, 3.0)
-		el := clampedElev * math.Pi / 180.0
-		az := azimDeg * math.Pi / 180.0
-		sunDir = math3d.Vec3{
-			X: float32(math.Cos(el) * math.Sin(az)),
-			Y: float32(math.Sin(el)),
-			Z: float32(-math.Cos(el) * math.Cos(az)),
-		}.Norm()
-		dayFade := atmoSmoothstep(-3.5, 4.0, elevDeg)
-		highBoost := atmoSmoothstep(4.0, 35.0, elevDeg)
-		sunIntensity = float32(0.55 + 1.55*dayFade + 1.05*highBoost)
-		sunDisc = float32(atmoSmoothstep(-2.0, 2.0, elevDeg))
-	} else {
-		// Cool moonlight/twilight directional fill at night without a synthetic sky disc.
-		el := 34.0 * math.Pi / 180.0
-		az := 32.0 * math.Pi / 180.0
-		sunDir = math3d.Vec3{
-			X: float32(math.Cos(el) * math.Sin(az)),
-			Y: float32(math.Sin(el)),
-			Z: float32(-math.Cos(el) * math.Cos(az)),
-		}.Norm()
-		sunIntensity = 0.18
-		sunDisc = 0.0
-	}
+	moonEl := 34.0 * math.Pi / 180.0
+	moonAz := 32.0 * math.Pi / 180.0
+	moonDir := math3d.Vec3{
+		X: float32(math.Cos(moonEl) * math.Sin(moonAz)),
+		Y: float32(math.Sin(moonEl)),
+		Z: float32(-math.Cos(moonEl) * math.Cos(moonAz)),
+	}.Norm()
+	moonMix := 1.0 - atmoSmoothstep(-10.0, -3.0, elevDeg)
+	dirMix := float32(moonMix)
+	sunDir = math3d.Vec3{
+		X: sunDir.X + (moonDir.X-sunDir.X)*dirMix,
+		Y: sunDir.Y + (moonDir.Y-sunDir.Y)*dirMix,
+		Z: sunDir.Z + (moonDir.Z-sunDir.Z)*dirMix,
+	}.Norm()
 
-	var nightGlow float64
-	if h < 7.0 {
-		nightGlow = 1.0 - atmoSmoothstep(5.4, 6.9, h)
-	} else {
-		nightGlow = atmoSmoothstep(16.5, 18.5, h)
-	}
-	// Completely turn off emissive building windows, lanterns, and streetlamps in bright daylight.
+	dayFade := atmoSmoothstep(-3.5, 4.0, elevDeg)
+	highBoost := atmoSmoothstep(4.0, 35.0, elevDeg)
+	sunIntensity := float32((0.55+1.55*dayFade+1.05*highBoost)*(1-moonMix) + 0.18*moonMix)
+	sunDisc := float32(atmoSmoothstep(-1.0, 2.0, elevDeg)) * float32(1-moonMix)
+
+	// Lamps follow solar elevation, not fixed clock windows: they come up
+	// through civil twilight and are off in full daylight.
+	nightGlow := 1.0 - atmoSmoothstep(-10.0, 12.0, elevDeg)
 	scaledNightGlow := float32(nightGlow * 1.25)
 
 	return AtmosphereState{
