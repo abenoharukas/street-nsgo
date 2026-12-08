@@ -152,9 +152,12 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
 	let exposed = lit * atmo.params.z;
-	let mapped = aces_tonemap(exposed);
+	let exp_luma = dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let sat_keep = mix(0.84, 0.68, clamp(exp_luma * 0.45, 0.0, 1.0));
+	let balanced = mix(vec3<f32>(exp_luma, exp_luma, exp_luma), exposed, sat_keep);
+	let mapped = aces_tonemap(balanced);
 	let srgb = min(linear_to_srgb(mapped), vec3<f32>(0.97, 0.97, 0.97));
-	let hdr_boost = min(max(exposed - vec3<f32>(1.05, 1.05, 1.05), vec3<f32>(0.0, 0.0, 0.0)) * 0.18, vec3<f32>(0.28, 0.28, 0.28));
+	let hdr_boost = min(max(exposed - vec3<f32>(1.25, 1.25, 1.25), vec3<f32>(0.0, 0.0, 0.0)) * 0.10, vec3<f32>(0.20, 0.20, 0.20));
 	return vec4<f32>(srgb + hdr_boost, 1.0);
 }
 `
@@ -220,7 +223,7 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 		in.world_normal,
 		base_color,
 		pbr_draw.pbr_params.x,
-	)) * (0.45 * glass_void_keep);
+	)) * (0.28 * glass_void_keep);
 	let street_glass_lit = eval_street_lights(
 		in.world_pos,
 		in.world_normal,
@@ -251,7 +254,11 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
-	let mapped = aces_tonemap(lit * atmo.params.z);
+	let exposed = lit * atmo.params.z;
+	let exp_luma = dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let sat_keep = mix(0.86, 0.70, clamp(exp_luma * 0.45, 0.0, 1.0));
+	let balanced = mix(vec3<f32>(exp_luma, exp_luma, exp_luma), exposed, sat_keep);
+	let mapped = aces_tonemap(balanced);
 	return vec4<f32>(linear_to_srgb(mapped), alpha);
 }
 `
@@ -357,6 +364,26 @@ fn fs_lantern(in: VertexOut) -> @location(0) vec4<f32> {
 	// Soft bloom concentrated at the center bulb spot, zero harsh wash on the outer paper rims.
 	let hdr_boost = base_color * vec3<f32>(1.0, 0.92, 0.74) * (bulb * night_t * 0.38);
 	return vec4<f32>(srgb + hdr_boost, 1.0);
+}
+`
+
+// streetLampShaderWGSL adds an HDR halo to the globe streetlamps. The core
+// still reads white, but the extra energy crosses the bloom threshold so the
+// post stack blooms these lamps and nothing else.
+var streetLampShaderWGSL = streetShaderCommonWGSL + streetLitHelperWGSL + `
+@fragment
+fn fs_lamp(in: VertexOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(base_tex, base_samp, in.uv);
+	let lit = shade_street_surface(in, texel);
+	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+	let dist = length(camera.eye.xyz - in.world_pos * camera.eye.w);
+	let fog_t = select(
+		0.0,
+		clamp((dist - atmo.params.x) / max(atmo.params.y - atmo.params.x, 1.0), 0.0, 0.86),
+		atmo.params.w > 0.5,
+	);
+	let glow = vec3<f32>(1.0, 0.86, 0.62) * (night_t * 4.0 * (1.0 - fog_t));
+	return vec4<f32>(lit.rgb + glow, 1.0);
 }
 `
 
@@ -796,6 +823,7 @@ type Renderer struct {
 	pipeDouble          *gpu.Pipeline
 	maskPipe            *gpu.Pipeline
 	lanternPipe         *gpu.Pipeline
+	lampPipe            *gpu.Pipeline
 	alphaPipe           *gpu.Pipeline
 	blendPipe           *gpu.Pipeline
 	ssrDepthPipe        *gpu.Pipeline
@@ -1132,6 +1160,10 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("compile lantern wgsl: %w", err)
 	}
+	lampMod, err := gpu.CompileWGSL(streetLampShaderWGSL)
+	if err != nil {
+		return fmt.Errorf("compile lamp wgsl: %w", err)
+	}
 	layouts := make([]*gpu.BindGroupLayout, baseColorGroup+1)
 	layouts[render3d.CameraGroup] = r.camBuf.Layout()
 	layouts[render3d.LightGroup] = r.lights.Layout()
@@ -1242,6 +1274,31 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	})
 	if err != nil {
 		return fmt.Errorf("create lantern pipeline: %w", err)
+	}
+	r.lampPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.lamp_pbr",
+		Layouts:       layouts,
+		Vertex:        gpu.ShaderStage{Module: lampMod, EntryPoint: "vs_main"},
+		Fragment:      gpu.ShaderStage{Module: lampMod, EntryPoint: "fs_lamp"},
+		VertexBuffers: staticVLayout,
+		SampleCount:   sceneSamples,
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       sceneDepthFmt,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    sceneColorFmt,
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create lamp pipeline: %w", err)
 	}
 	r.alphaPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.alpha_pbr",
@@ -1744,6 +1801,8 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 				} else if strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") {
 					pipeKind = render3d.StaticPipeCustom0
 					isLantern = true
+				} else if strings.Contains(nl, "warm_lamp") {
+					pipeKind = render3d.StaticPipeCustom1
 				} else if mat.DoubleSide {
 					pipeKind = render3d.StaticPipeDoubleSided
 				}
@@ -2533,10 +2592,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				mat.BaseColor = sl.baseMat.BaseColor.Scale(0.16)
 				mat.Emissive = math3d.Vec3{}
 			} else {
-				emScale := float32(intensity) / nightGlow
-				if emScale > 3.5 {
-					emScale = 3.5
-				}
+				emScale := float32(intensity) * 0.55 / 1.25
 				mat.Emissive = sl.baseEmissive.Scale(emScale)
 			}
 			if sl.paletteSlot >= 0 && sl.paletteSlot < len(r.paletteSlots) {
@@ -2660,7 +2716,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				SmallMinDist:            70.0,
 				SmallEmissiveRadiusMax:  0.75,
 				SmallEmissiveMaxDist:    115.0,
-				EmissiveExemptPipelines: 1 << render3d.StaticPipeCustom0,
+				EmissiveExemptPipelines: 1<<render3d.StaticPipeCustom0 | 1<<render3d.StaticPipeCustom1,
 				Occluder:                activeOcc,
 			}, &r.visSet)
 
@@ -2693,6 +2749,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	maskList := r.visSet.DrawsFor(render3d.StaticPipeAlphaMask)
 	doubleList := r.visSet.DrawsFor(render3d.StaticPipeDoubleSided)
 	lanternList := r.visSet.DrawsFor(render3d.StaticPipeCustom0)
+	lampList := r.visSet.DrawsFor(render3d.StaticPipeCustom1)
 	alphaList := r.visSet.DrawsFor(render3d.StaticPipeAlphaBlend)
 	additiveList := r.visSet.DrawsFor(render3d.StaticPipeAdditive)
 	wetGroundList := r.cachedWetGnd
@@ -2803,6 +2860,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		drawBucket(r.pipeDouble, doubleList)
 		drawBucket(r.maskPipe, maskList)
 		drawBucket(r.lanternPipe, lanternList)
+		drawBucket(r.lampPipe, lampList)
 		drawBucket(r.alphaPipe, alphaList)
 		drawBucket(r.blendPipe, additiveList)
 		r.lastDrawn = drawn

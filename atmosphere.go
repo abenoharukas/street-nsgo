@@ -253,8 +253,8 @@ func stackCircuitColor(matName string, fallback math3d.Vec3) (math3d.Vec3, uint8
 		}
 		t := float32((g*11+5)%16) / 15.0
 		return math3d.Vec3{
-			X: 0.94 - 0.12*t,
-			Y: 0.95 - 0.02*t,
+			X: 0.96 - 0.07*t,
+			Y: 0.97 - 0.01*t,
 			Z: 1.00,
 		}, stackKindOffice
 	}
@@ -266,15 +266,15 @@ func stackCircuitColor(matName string, fallback math3d.Vec3) (math3d.Vec3, uint8
 		t := float32((g*13+7)%16) / 15.0
 		return math3d.Vec3{
 			X: 1.00,
-			Y: 0.63 + 0.12*t,
-			Z: 0.30 + 0.14*t,
+			Y: 0.78 + 0.09*t,
+			Z: 0.56 + 0.12*t,
 		}, stackKindApartment
 	}
 	if strings.HasPrefix(matName, "Stack_Mall_Glow") {
-		return math3d.Vec3{X: 1.00, Y: 0.74, Z: 0.42}, stackKindMall
+		return math3d.Vec3{X: 1.00, Y: 0.84, Z: 0.64}, stackKindMall
 	}
 	if strings.HasPrefix(matName, "Stack_Light_Warm") {
-		return math3d.Vec3{X: 1.00, Y: 0.68, Z: 0.34}, stackKindGarden
+		return math3d.Vec3{X: 1.00, Y: 0.80, Z: 0.58}, stackKindGarden
 	}
 	maxC := max(fallback.X, max(fallback.Y, fallback.Z))
 	if maxC > 1e-4 {
@@ -802,18 +802,18 @@ func (s *stackLightSystem) Update(dev *gpu.Device, hour float64, atmo Atmosphere
 			if rawInt <= 0.004 {
 				continue
 			}
-			zoneGain := float32(0.76)
+			zoneGain := float32(0.38)
 			switch cl.kind {
 			case stackKindApartment:
-				zoneGain = 0.86
+				zoneGain = 0.42
 			case stackKindMall:
-				zoneGain = 1.05
+				zoneGain = 0.48
 			case stackKindGarden:
-				zoneGain = 1.15
+				zoneGain = 0.42
 			case stackKindVoid:
-				zoneGain = 0.68
+				zoneGain = 0.36
 			}
-			rad := float32(rawInt) * zoneGain * cl.areaWeight
+			rad := float32(rawInt) * zoneGain * cl.areaWeight * nightFactor
 			active = append(active, activeCand{cl: cl, radiance: rad})
 		}
 	}
@@ -1226,7 +1226,7 @@ fn eval_stack_glass_scatter(world_pos: vec3<f32>, world_normal: vec3<f32>, view_
 				let one_m = 1.0 - t_rad * t_rad;
 				let falloff_k = select(0.08, 0.015, Lgt.color_kind.w >= 3.5);
 				let w = mask_bot * mask_top * one_m * one_m / (1.0 + falloff_k * horiz_d2);
-				glow = glow + Lgt.color_kind.rgb * (w * 0.14 * rim);
+				glow = glow + Lgt.color_kind.rgb * (w * 0.07 * rim);
 			}
 		}
 		k = k + 1u;
@@ -1355,7 +1355,7 @@ func classifyStreetLightMaterial(mat streetMaterial) (kind uint8, col math3d.Vec
 	// 1. Lanterns / chochin rows along both sides of Shotengai.
 	if strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") || strings.Contains(nl, "suzuran_globe") {
 		base := normCol(mat.PBR.Emissive, normCol(mat.PBR.BaseColor, math3d.Vec3{X: 1.0, Y: 0.62, Z: 0.24}))
-		warm := math3d.Vec3{X: 1.0, Y: 0.58, Z: 0.22}
+		warm := math3d.Vec3{X: 1.0, Y: 0.70, Z: 0.38}
 		return streetKindLantern, base.Scale(0.35).Add(warm.Scale(0.65)), true
 	}
 
@@ -1368,8 +1368,8 @@ func classifyStreetLightMaterial(mat streetMaterial) (kind uint8, col math3d.Vec
 		t := float32(h%8) / 7.0
 		return streetKindWindow, math3d.Vec3{
 			X: 1.00,
-			Y: 0.68 + 0.14*t,
-			Z: 0.30 + 0.16*t,
+			Y: 0.78 + 0.10*t,
+			Z: 0.50 + 0.14*t,
 		}, true
 	}
 
@@ -1379,8 +1379,8 @@ func classifyStreetLightMaterial(mat streetMaterial) (kind uint8, col math3d.Vec
 			if strings.Contains(nl, "cooler") {
 				return streetKindShop, math3d.Vec3{X: 0.72, Y: 0.92, Z: 1.00}, true
 			}
-			base := normCol(mat.PBR.Emissive, math3d.Vec3{X: 1.0, Y: 0.78, Z: 0.42})
-			warm := math3d.Vec3{X: 1.0, Y: 0.78, Z: 0.42}
+			base := normCol(mat.PBR.Emissive, math3d.Vec3{X: 1.0, Y: 0.84, Z: 0.56})
+			warm := math3d.Vec3{X: 1.0, Y: 0.84, Z: 0.56}
 			return streetKindShop, base.Scale(0.40).Add(warm.Scale(0.60)), true
 		}
 	}
@@ -1388,7 +1388,7 @@ func classifyStreetLightMaterial(mat streetMaterial) (kind uint8, col math3d.Vec
 	// 4. Terrace ground lamps, neon/fascia signs, and other emissive street fixtures.
 	hasEmissive := mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0
 	if strings.Contains(nl, "terrace_lamp") || strings.Contains(nl, "ground_light") {
-		return streetKindSign, math3d.Vec3{X: 1.0, Y: 0.68, Z: 0.28}, true
+		return streetKindSign, math3d.Vec3{X: 1.0, Y: 0.78, Z: 0.48}, true
 	}
 	if hasEmissive {
 		if strings.Contains(nl, "lamp") || strings.Contains(nl, "bulb") || strings.Contains(nl, "globe") || strings.Contains(nl, "interior") {
