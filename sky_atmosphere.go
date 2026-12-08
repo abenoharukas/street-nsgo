@@ -72,78 +72,69 @@ func DefaultAtmospherePresets() []AtmospherePreset {
 	}
 }
 
-// DefaultAtmosphereKeyframes returns balanced outdoor 24-hour sky/lighting keyframes.
+// DefaultAtmosphereKeyframes returns balanced outdoor 24-hour sky/lighting keyframes
+// matched to streets/web/atmosphere.js TIME_KEYFRAMES.
 func DefaultAtmosphereKeyframes() []AtmosphereKeyframe {
 	return []AtmosphereKeyframe{
 		{
-			Hour: 0.0, Zenith: "0a1836", MidSky: "152b56", Horizon: "243f70",
-			GlowColor: "365894", SunColor: "a8c6f8", HemiSky: "4668a6", HemiGround: "222838",
-			HemiIntensity: 0.30, FogColor: "1b2f54", Exposure: 1.12, EnvIntensity: 0.42, GlowStrength: 0.12,
+			Hour: 0.0, Zenith: "070e1c", MidSky: "101b30", Horizon: "1e2c45",
+			GlowColor: "2c3e5e", SunColor: "a6bad9", HemiSky: "2d3f60", HemiGround: "10131a",
+			HemiIntensity: 0.28, FogColor: "131d2e", Exposure: 0.88, EnvIntensity: 0.18, GlowStrength: 0.04,
 		},
 		{
-			Hour: 4.75, Zenith: "0e1d44", MidSky: "243568", Horizon: "4e4872",
-			GlowColor: "c9686b", SunColor: "ff9668", HemiSky: "485888", HemiGround: "242634",
-			HemiIntensity: 0.34, FogColor: "2c3658", Exposure: 1.08, EnvIntensity: 0.44, GlowStrength: 0.30,
+			Hour: 4.75, Zenith: "0e1933", MidSky: "202e4d", Horizon: "474a66",
+			GlowColor: "bf7974", SunColor: "f2a982", HemiSky: "3d4f70", HemiGround: "181a22",
+			HemiIntensity: 0.34, FogColor: "273045", Exposure: 0.86, EnvIntensity: 0.24, GlowStrength: 0.18,
 		},
 		{
-			Hour: 5.4, Zenith: "112d72", MidSky: "335c9d", Horizon: "87a2c4",
-			GlowColor: "e59365", SunColor: "ffae74", HemiSky: "6e93c6", HemiGround: "2f2e33",
-			HemiIntensity: 0.40, FogColor: "6e88a8", Exposure: 1.02, EnvIntensity: 0.50, GlowStrength: 0.62,
+			Hour: 6.15, Zenith: "224b88", MidSky: "5280ba", Horizon: "dbe0e6",
+			GlowColor: "ff8447", SunColor: "ffba6e", HemiSky: "88b0e0", HemiGround: "4a3628",
+			HemiIntensity: 0.44, FogColor: "bec8d6", Exposure: 0.78, EnvIntensity: 0.50, GlowStrength: 0.95,
 		},
 		{
-			Hour: 6.15, Zenith: "143885", MidSky: "4379c7", Horizon: "c2d3e8",
-			GlowColor: "ffad6e", SunColor: "ffbe82", HemiSky: "8bb2e6", HemiGround: "353132",
-			HemiIntensity: 0.46, FogColor: "9fb4cf", Exposure: 0.98, EnvIntensity: 0.54, GlowStrength: 1.0,
+			Hour: 8.25, Zenith: "2462ad", MidSky: "5d9ed8", Horizon: "cce4f4",
+			GlowColor: "ffedd0", SunColor: "ffeec9", HemiSky: "84b8ed", HemiGround: "322f2b",
+			HemiIntensity: 0.38, FogColor: "bed8eb", Exposure: 0.74, EnvIntensity: 0.45, GlowStrength: 0.56,
 		},
 		{
-			Hour: 8.25, Zenith: "093e9c", MidSky: "1e6fe0", Horizon: "85c6f8",
-			GlowColor: "ffe8bd", SunColor: "ffe7bf", HemiSky: "7ab8ff", HemiGround: "33302c",
-			HemiIntensity: 0.48, FogColor: "8ec4f2", Exposure: 0.92, EnvIntensity: 0.54, GlowStrength: 0.55,
+			Hour: 11.5, Zenith: "205ca6", MidSky: "5698d4", Horizon: "cbe3f4",
+			GlowColor: "fff4de", SunColor: "fff5e0", HemiSky: "7fb5ec", HemiGround: "2f2d2a",
+			HemiIntensity: 0.36, FogColor: "bdd7ea", Exposure: 0.73, EnvIntensity: 0.44, GlowStrength: 0.44,
 		},
 		{
-			Hour: 11.5, Zenith: "06358f", MidSky: "1664d9", Horizon: "72baf7",
-			GlowColor: "fff2d6", SunColor: "fff2da", HemiSky: "72b3ff", HemiGround: "2f2c29",
-			HemiIntensity: 0.46, FogColor: "86bef0", Exposure: 0.88, EnvIntensity: 0.52, GlowStrength: 0.45,
+			Hour: 13.5, Zenith: "215ea8", MidSky: "589ad6", Horizon: "cde5f5",
+			GlowColor: "fff2d8", SunColor: "fff4e0", HemiSky: "80b6ed", HemiGround: "2f2d2a",
+			HemiIntensity: 0.36, FogColor: "bfd9ec", Exposure: 0.73, EnvIntensity: 0.44, GlowStrength: 0.48,
 		},
 		{
-			Hour: 13.5, Zenith: "06348c", MidSky: "1562d6", Horizon: "74bcf7",
-			GlowColor: "fff0d2", SunColor: "fff0d4", HemiSky: "70b2ff", HemiGround: "2e2b28",
-			HemiIntensity: 0.46, FogColor: "84bcf0", Exposure: 0.88, EnvIntensity: 0.52, GlowStrength: 0.50,
+			Hour: 16.0, Zenith: "24589e", MidSky: "5d93cc", Horizon: "e4d8ca",
+			GlowColor: "ffd08f", SunColor: "ffd79a", HemiSky: "86b2e3", HemiGround: "3a3026",
+			HemiIntensity: 0.38, FogColor: "c9d4e0", Exposure: 0.75, EnvIntensity: 0.46, GlowStrength: 0.72,
 		},
 		{
-			Hour: 16.0, Zenith: "0d3c94", MidSky: "2c6ec9", Horizon: "aac9e8",
-			GlowColor: "ffd18c", SunColor: "ffd99e", HemiSky: "8bb8f0", HemiGround: "36302b",
-			HemiIntensity: 0.48, FogColor: "a8bfd9", Exposure: 0.92, EnvIntensity: 0.55, GlowStrength: 0.72,
+			Hour: 16.85, Zenith: "214e91", MidSky: "5280bd", Horizon: "ecc8a8",
+			GlowColor: "ff9645", SunColor: "ffb560", HemiSky: "7ea4db", HemiGround: "634125",
+			HemiIntensity: 0.42, FogColor: "cbbeb8", Exposure: 0.80, EnvIntensity: 0.50, GlowStrength: 0.96,
 		},
 		{
-			Hour: 17.5, Zenith: "1b437a", MidSky: "4474b0", Horizon: "b8cadc",
-			GlowColor: "f2a45a", SunColor: "ffbe78", HemiSky: "7da2d1", HemiGround: "342f2c",
-			HemiIntensity: 0.42, FogColor: "94abc4", Exposure: 0.96, EnvIntensity: 0.50, GlowStrength: 1.00,
+			Hour: 17.5, Zenith: "1e4480", MidSky: "446fa8", Horizon: "ebb99b",
+			GlowColor: "ff5d2e", SunColor: "ffa140", HemiSky: "7d9fd1", HemiGround: "874f24",
+			HemiIntensity: 0.48, FogColor: "bda9a6", Exposure: 0.85, EnvIntensity: 0.54, GlowStrength: 1.08,
 		},
 		{
-			Hour: 18.25, Zenith: "102752", MidSky: "274c82", Horizon: "7e94ad",
-			GlowColor: "eba06a", SunColor: "ffa86e", HemiSky: "5e7fad", HemiGround: "282832",
-			HemiIntensity: 0.36, FogColor: "52617d", Exposure: 0.96, EnvIntensity: 0.46, GlowStrength: 0.50,
+			Hour: 18.75, Zenith: "0d1b38", MidSky: "1e3561", Horizon: "455c82",
+			GlowColor: "e8683c", SunColor: "f59a69", HemiSky: "476294", HemiGround: "1a1d28",
+			HemiIntensity: 0.42, FogColor: "263657", Exposure: 0.86, EnvIntensity: 0.30, GlowStrength: 0.20,
 		},
 		{
-			Hour: 18.75, Zenith: "081124", MidSky: "122144", Horizon: "24385c",
-			GlowColor: "d97848", SunColor: "f09060", HemiSky: "3d5278", HemiGround: "1c2130",
-			HemiIntensity: 0.30, FogColor: "192640", Exposure: 0.98, EnvIntensity: 0.42, GlowStrength: 0.08,
+			Hour: 20.1, Zenith: "070e1c", MidSky: "101b30", Horizon: "1e2c45",
+			GlowColor: "2c3e5e", SunColor: "a6bad9", HemiSky: "2d3f60", HemiGround: "10131a",
+			HemiIntensity: 0.28, FogColor: "131d2e", Exposure: 0.88, EnvIntensity: 0.18, GlowStrength: 0.05,
 		},
 		{
-			Hour: 19.5, Zenith: "060c1a", MidSky: "0e1933", Horizon: "1b2b4a",
-			GlowColor: "6e6878", SunColor: "a896a6", HemiSky: "354666", HemiGround: "1a1e2b",
-			HemiIntensity: 0.26, FogColor: "152036", Exposure: 0.95, EnvIntensity: 0.38, GlowStrength: 0.12,
-		},
-		{
-			Hour: 20.1, Zenith: "050914", MidSky: "0c1426", Horizon: "162238",
-			GlowColor: "2e446b", SunColor: "96adc9", HemiSky: "2f3f5c", HemiGround: "181d29",
-			HemiIntensity: 0.24, FogColor: "111b2e", Exposure: 0.94, EnvIntensity: 0.36, GlowStrength: 0.12,
-		},
-		{
-			Hour: 24.0, Zenith: "050914", MidSky: "0c1426", Horizon: "162238",
-			GlowColor: "2e446b", SunColor: "96adc9", HemiSky: "2f3f5c", HemiGround: "181d29",
-			HemiIntensity: 0.24, FogColor: "111b2e", Exposure: 0.94, EnvIntensity: 0.36, GlowStrength: 0.10,
+			Hour: 24.0, Zenith: "070e1c", MidSky: "101b30", Horizon: "1e2c45",
+			GlowColor: "2c3e5e", SunColor: "a6bad9", HemiSky: "2d3f60", HemiGround: "10131a",
+			HemiIntensity: 0.28, FogColor: "131d2e", Exposure: 0.88, EnvIntensity: 0.18, GlowStrength: 0.04,
 		},
 	}
 }
@@ -312,13 +303,24 @@ struct AtmosphereUniform {
 `
 
 const atmosphereFunctionsWGSL = `
+// Three.js ACESFilmicToneMapping (Stephen Hill sRGB -> AP1 -> RRT/ODT -> sRGB).
+// Naturally desaturates bright highlights and avoids Narkowicz per-channel saturation blowup.
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-	let a = 2.51;
-	let b = 0.03;
-	let c = 2.43;
-	let d = 0.59;
-	let e = 0.14;
-	return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+	let c = max(x, vec3<f32>(0.0, 0.0, 0.0)) / 0.6;
+	let v = vec3<f32>(
+		0.59719 * c.x + 0.35458 * c.y + 0.04823 * c.z,
+		0.07600 * c.x + 0.90834 * c.y + 0.01566 * c.z,
+		0.02840 * c.x + 0.13383 * c.y + 0.83777 * c.z,
+	);
+	let a = v * (v + vec3<f32>(0.0245786, 0.0245786, 0.0245786)) - vec3<f32>(0.000090537, 0.000090537, 0.000090537);
+	let b = v * (0.983729 * v + vec3<f32>(0.4329510, 0.4329510, 0.4329510)) + vec3<f32>(0.238081, 0.238081, 0.238081);
+	let rrt = a / b;
+	let out_rgb = vec3<f32>(
+		 1.60475 * rrt.x - 0.53108 * rrt.y - 0.07367 * rrt.z,
+		-0.10208 * rrt.x + 1.10813 * rrt.y - 0.00605 * rrt.z,
+		-0.00327 * rrt.x - 0.07276 * rrt.y + 1.07602 * rrt.z,
+	);
+	return clamp(out_rgb, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
 }
 
 fn sample_sky_dir(dir: vec3<f32>) -> vec3<f32> {

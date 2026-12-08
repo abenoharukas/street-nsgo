@@ -152,10 +152,7 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
 	let exposed = lit * atmo.params.z;
-	let exp_luma = dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let sat_keep = mix(0.84, 0.68, clamp(exp_luma * 0.45, 0.0, 1.0));
-	let balanced = mix(vec3<f32>(exp_luma, exp_luma, exp_luma), exposed, sat_keep);
-	let mapped = aces_tonemap(balanced);
+	let mapped = aces_tonemap(exposed);
 	let srgb = min(linear_to_srgb(mapped), vec3<f32>(0.97, 0.97, 0.97));
 	let hdr_boost = min(max(exposed - vec3<f32>(1.25, 1.25, 1.25), vec3<f32>(0.0, 0.0, 0.0)) * 0.10, vec3<f32>(0.20, 0.20, 0.20));
 	return vec4<f32>(srgb + hdr_boost, 1.0);
@@ -254,11 +251,7 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
-	let exposed = lit * atmo.params.z;
-	let exp_luma = dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let sat_keep = mix(0.86, 0.70, clamp(exp_luma * 0.45, 0.0, 1.0));
-	let balanced = mix(vec3<f32>(exp_luma, exp_luma, exp_luma), exposed, sat_keep);
-	let mapped = aces_tonemap(balanced);
+	let mapped = aces_tonemap(lit * atmo.params.z);
 	return vec4<f32>(linear_to_srgb(mapped), alpha);
 }
 `
@@ -824,6 +817,7 @@ type Renderer struct {
 	maskPipe            *gpu.Pipeline
 	lanternPipe         *gpu.Pipeline
 	lampPipe            *gpu.Pipeline
+	windowPipe          *gpu.Pipeline
 	alphaPipe           *gpu.Pipeline
 	blendPipe           *gpu.Pipeline
 	ssrDepthPipe        *gpu.Pipeline
@@ -1164,6 +1158,10 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("compile lamp wgsl: %w", err)
 	}
+	windowMod, err := gpu.CompileWGSL(streetWindowShaderWGSL)
+	if err != nil {
+		return fmt.Errorf("compile window parallax wgsl: %w", err)
+	}
 	layouts := make([]*gpu.BindGroupLayout, baseColorGroup+1)
 	layouts[render3d.CameraGroup] = r.camBuf.Layout()
 	layouts[render3d.LightGroup] = r.lights.Layout()
@@ -1299,6 +1297,31 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	})
 	if err != nil {
 		return fmt.Errorf("create lamp pipeline: %w", err)
+	}
+	r.windowPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.window_parallax_pbr",
+		Layouts:       layouts,
+		Vertex:        gpu.ShaderStage{Module: windowMod, EntryPoint: "vs_main"},
+		Fragment:      gpu.ShaderStage{Module: windowMod, EntryPoint: "fs_window"},
+		VertexBuffers: staticVLayout,
+		SampleCount:   sceneSamples,
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullNone,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       sceneDepthFmt,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    sceneColorFmt,
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create window parallax pipeline: %w", err)
 	}
 	r.alphaPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.alpha_pbr",
@@ -1726,15 +1749,17 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 	r.stackLights = r.stackLights[:0]
 	for mid, sm := range r.scene.Materials {
 		slot := min(mid+1, render3d.MaxStaticPaletteSlots-1)
-		isGnd := float32(0)
+		customTag := float32(0)
 		if mid < r.scene.TowerMatStart && sm.AlphaMode != "BLEND" && isWetGroundMaterial(strings.ToLower(sm.Name)) {
-			isGnd = 1.0
+			customTag = 1.0
+		} else if wMode, ok := windowParallaxMode(sm.Name); ok {
+			customTag = float32(wMode)
 		}
 		r.paletteSlots[slot] = render3d.StaticPaletteSlot{
 			Material:    sm.PBR,
 			AlphaCutoff: sm.AlphaCutoff,
 			NormalScale: sm.NormalScale,
-			CustomTag:   isGnd,
+			CustomTag:   customTag,
 		}
 		if isStackGroupedLight(sm.Name) {
 			em, _ := stackCircuitColor(sm.Name, sm.PBR.Emissive)
@@ -1803,6 +1828,8 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					isLantern = true
 				} else if strings.Contains(nl, "warm_lamp") {
 					pipeKind = render3d.StaticPipeCustom1
+				} else if _, ok := windowParallaxMode(mat.Name); ok {
+					pipeKind = render3d.StaticPipeCustom2
 				} else if mat.DoubleSide {
 					pipeKind = render3d.StaticPipeDoubleSided
 				}
@@ -2750,6 +2777,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	doubleList := r.visSet.DrawsFor(render3d.StaticPipeDoubleSided)
 	lanternList := r.visSet.DrawsFor(render3d.StaticPipeCustom0)
 	lampList := r.visSet.DrawsFor(render3d.StaticPipeCustom1)
+	windowList := r.visSet.DrawsFor(render3d.StaticPipeCustom2)
 	alphaList := r.visSet.DrawsFor(render3d.StaticPipeAlphaBlend)
 	additiveList := r.visSet.DrawsFor(render3d.StaticPipeAdditive)
 	wetGroundList := r.cachedWetGnd
@@ -2861,6 +2889,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		drawBucket(r.maskPipe, maskList)
 		drawBucket(r.lanternPipe, lanternList)
 		drawBucket(r.lampPipe, lampList)
+		drawBucket(r.windowPipe, windowList)
 		drawBucket(r.alphaPipe, alphaList)
 		drawBucket(r.blendPipe, additiveList)
 		r.lastDrawn = drawn
