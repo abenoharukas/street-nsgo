@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -282,16 +283,22 @@ func Root(cx *core.Scope) core.Node {
 	rainSig := core.NewSignal(cx, false)
 	flyModeSig := core.NewSignal(cx, false)
 	fpsSig := core.NewSignal(cx, 0.0)
-	statusSig := core.NewSignal(cx, "Loading street + The Stack GLB...")
+	statusSig := core.NewSignal(cx, "Generating procedural street + loading The Stack...")
 	statsSig := core.NewSignal(cx, "—")
 	errSig := core.NewSignal(cx, "")
 
 	var loadedScene atomic.Pointer[streetScene]
 	var loadErr atomic.Pointer[string]
 
-	// Parse the GLBs off the UI/render goroutine so the window opens immediately.
+	// Generate the procedural street via Node.js and parse The Stack GLB off the UI/render goroutine.
 	go func() {
-		sc, err := loadStreetGLB(defaultGLBPath, defaultTowerGLBPath, defaultSceneJSONPath)
+		var sc *streetScene
+		var err error
+		if os.Getenv("STREET_USE_GLB") == "1" {
+			sc, err = loadStreetGLB(defaultGLBPath, defaultTowerGLBPath, defaultSceneJSONPath)
+		} else {
+			sc, err = loadStreetProcedural(defaultStreamScriptPath, defaultTowerGLBPath, defaultSceneJSONPath)
+		}
 		if err != nil {
 			msg := err.Error()
 			loadErr.Store(&msg)

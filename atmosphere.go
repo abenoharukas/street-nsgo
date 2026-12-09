@@ -1829,7 +1829,7 @@ fn eval_street_corridor_gi(
 			let far_bounce = far_ramp * height_atten * shape_w * z_mod * 0.62;
 
 			let h_mix = clamp((rel_h - 4.0) / 18.0, 0.0, 1.0);
-			let gi_tint = mix(vec3<f32>(1.00, 0.74, 0.42), vec3<f32>(0.68, 0.72, 0.88), h_mix);
+			let gi_tint = mix(vec3<f32>(1.00, 0.64, 0.26), vec3<f32>(0.68, 0.72, 0.88), h_mix);
 			out_col = out_col + gi_albedo * gi_tint * ((mid_uplight + far_bounce) * corridor_mask);
 		}
 	}

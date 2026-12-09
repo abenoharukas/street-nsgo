@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"math"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,9 +24,10 @@ import (
 )
 
 const (
-	defaultGLBPath       = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
-	defaultTowerGLBPath  = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
-	defaultSceneJSONPath = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
+	defaultGLBPath          = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
+	defaultStreamScriptPath = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
+	defaultTowerGLBPath     = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
+	defaultSceneJSONPath    = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
 )
 
 // SceneConfig mirrors streets/native/playground-scene.json.
@@ -156,21 +161,396 @@ func loadStreetGLB(glbPath, towerGLBPath, jsonPath string) (*streetScene, error)
 		return nil, fmt.Errorf("street glb: %w", err)
 	}
 
+	if err := appendTowerAndFinalize(out, towerGLBPath); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// loadStreetProcedural invokes the shared Web procedural generator via Node.js
+// and streams the generated street geometry, materials, textures, and instances
+// directly into streetScene without writing or parsing a monolithic GLB.
+func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetScene, error) {
+	cfg, err := loadSceneConfig(jsonPath)
+	if err != nil {
+		return nil, fmt.Errorf("load scene json: %w", err)
+	}
+
+	out := &streetScene{Config: cfg}
+	cmd := exec.Command("node", scriptPath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("node stdout pipe: %w", err)
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start node generator: %w", err)
+	}
+
+	streamErr := appendStream(out, stdout)
+	waitErr := cmd.Wait()
+	if streamErr != nil {
+		return nil, fmt.Errorf("procedural stream: %w (stderr: %s)", streamErr, strings.TrimSpace(stderrBuf.String()))
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("node generator exited: %w (stderr: %s)", waitErr, strings.TrimSpace(stderrBuf.String()))
+	}
+
+	if err := appendTowerAndFinalize(out, towerGLBPath); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
 	out.TowerMatStart = len(out.Materials)
 	out.TowerMeshStart = len(out.Meshes)
 	out.TowerInstStart = len(out.Instances)
 
 	if towerGLBPath != "" {
-		tPos := math3d.Vec3{X: cfg.Tower.Pos[0], Y: cfg.Tower.Pos[1], Z: cfg.Tower.Pos[2]}
-		tRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, cfg.Tower.Yaw)
+		tPos := math3d.Vec3{X: out.Config.Tower.Pos[0], Y: out.Config.Tower.Pos[1], Z: out.Config.Tower.Pos[2]}
+		tRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, out.Config.Tower.Yaw)
 		towerWorld := math3d.TRS(tPos, tRot, math3d.Vec3{X: 1, Y: 1, Z: 1})
 		if err := appendGLB(out, towerGLBPath, towerWorld); err != nil {
-			return nil, fmt.Errorf("tower glb: %w", err)
+			return fmt.Errorf("tower glb: %w", err)
 		}
 	}
 
 	out.WalkGrid = buildWalkableGrid(out)
-	return out, nil
+	return nil
+}
+
+func appendStream(out *streetScene, r io.Reader) error {
+	br := bufio.NewReaderSize(r, 1<<20)
+	var hdr [24]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return fmt.Errorf("read header: %w", err)
+	}
+	if string(hdr[0:4]) != "NSTR" {
+		return fmt.Errorf("invalid stream magic %q", string(hdr[0:4]))
+	}
+	version := binary.LittleEndian.Uint32(hdr[4:8])
+	if version != 1 {
+		return fmt.Errorf("unsupported stream version %d", version)
+	}
+	numImages := int(binary.LittleEndian.Uint32(hdr[8:12]))
+	numMaterials := int(binary.LittleEndian.Uint32(hdr[12:16]))
+	numMeshes := int(binary.LittleEndian.Uint32(hdr[16:20]))
+	numInstances := int(binary.LittleEndian.Uint32(hdr[20:24]))
+
+	imgBase := len(out.Images)
+	matBase := len(out.Materials)
+	meshBase := len(out.Meshes)
+	out.Images = append(out.Images, make([]image.Image, numImages)...)
+	out.ImageIsLinear = append(out.ImageIsLinear, make([]bool, numImages)...)
+	out.Materials = append(out.Materials, make([]streetMaterial, numMaterials)...)
+	out.Meshes = append(out.Meshes, make([]streetMesh, numMeshes)...)
+
+	// 1. Images (raw RGBA)
+	var imgMeta [9]byte
+	for i := range numImages {
+		if _, err := io.ReadFull(br, imgMeta[:]); err != nil {
+			return fmt.Errorf("read image %d meta: %w", i, err)
+		}
+		w := int(binary.LittleEndian.Uint32(imgMeta[0:4]))
+		h := int(binary.LittleEndian.Uint32(imgMeta[4:8]))
+		enc := imgMeta[8]
+		if enc != 0 {
+			return fmt.Errorf("unsupported image %d encoding %d", i, enc)
+		}
+		pix := make([]byte, w*h*4)
+		if _, err := io.ReadFull(br, pix); err != nil {
+			return fmt.Errorf("read image %d pixels: %w", i, err)
+		}
+		out.Images[imgBase+i] = &image.NRGBA{
+			Pix:    pix,
+			Stride: w * 4,
+			Rect:   image.Rect(0, 0, w, h),
+		}
+	}
+
+	// 2. Materials
+	var u16 [2]byte
+	var matBody [70]byte
+	readF32 := func(b []byte, off int) float32 {
+		return math.Float32frombits(binary.LittleEndian.Uint32(b[off : off+4]))
+	}
+	for i := range numMaterials {
+		if _, err := io.ReadFull(br, u16[:]); err != nil {
+			return fmt.Errorf("read mat %d name len: %w", i, err)
+		}
+		nameLen := int(binary.LittleEndian.Uint16(u16[:]))
+		nameBuf := make([]byte, nameLen)
+		if nameLen > 0 {
+			if _, err := io.ReadFull(br, nameBuf); err != nil {
+				return fmt.Errorf("read mat %d name: %w", i, err)
+			}
+		}
+		if _, err := io.ReadFull(br, matBody[:]); err != nil {
+			return fmt.Errorf("read mat %d body: %w", i, err)
+		}
+		name := string(nameBuf)
+		baseColor := math3d.Vec3{X: readF32(matBody[:], 0), Y: readF32(matBody[:], 4), Z: readF32(matBody[:], 8)}
+		alpha := readF32(matBody[:], 12)
+		metallic := readF32(matBody[:], 16)
+		roughness := readF32(matBody[:], 20)
+		emissive := math3d.Vec3{X: readF32(matBody[:], 24), Y: readF32(matBody[:], 28), Z: readF32(matBody[:], 32)}
+		strength := readF32(matBody[:], 36)
+		normalScale := readF32(matBody[:], 40)
+		alphaCutoff := readF32(matBody[:], 44)
+		transmission := readF32(matBody[:], 48)
+		alphaModeByte := matBody[52]
+		doubleSide := matBody[53] != 0
+		baseTex := int(int32(binary.LittleEndian.Uint32(matBody[54:58])))
+		emisTex := int(int32(binary.LittleEndian.Uint32(matBody[58:62])))
+		normTex := int(int32(binary.LittleEndian.Uint32(matBody[62:66])))
+		mrTex := int(int32(binary.LittleEndian.Uint32(matBody[66:70])))
+
+		if baseTex >= 0 {
+			baseTex += imgBase
+		}
+		if emisTex >= 0 {
+			emisTex += imgBase
+		}
+		if normTex >= 0 {
+			normTex += imgBase
+		}
+		if mrTex >= 0 {
+			mrTex += imgBase
+		}
+
+		alphaMode := string(gltf.AlphaOpaque)
+		switch alphaModeByte {
+		case 1:
+			alphaMode = string(gltf.AlphaMask)
+		case 2:
+			alphaMode = string(gltf.AlphaBlend)
+		}
+
+		if strength <= 0 {
+			strength = 1.0
+		}
+		if strength > 1.0 {
+			strength = 0.45 + float32(math.Log1p(float64(strength-1.0)))*0.11
+		}
+		if strength > 1.05 {
+			strength = 1.05
+		}
+
+		mat := streetMaterial{
+			Name: name,
+			PBR: render3d.PBRMaterial{
+				BaseColor: baseColor,
+				Alpha:     alpha,
+				Metallic:  metallic,
+				Roughness: roughness,
+				Emissive:  emissive.Scale(strength),
+			},
+			BaseTexIdx:     baseTex,
+			EmissiveTexIdx: emisTex,
+			NormalTexIdx:   normTex,
+			MRTexIdx:       mrTex,
+			NormalScale:    normalScale,
+			AlphaMode:      alphaMode,
+			AlphaCutoff:    alphaCutoff,
+			DoubleSide:     doubleSide,
+		}
+		if mat.MRTexIdx >= 0 {
+			out.ImageIsLinear[mat.MRTexIdx] = true
+		}
+		if mat.NormalTexIdx >= 0 {
+			out.ImageIsLinear[mat.NormalTexIdx] = true
+		}
+		if transmission > 0.35 {
+			nameLower := strings.ToLower(name)
+			if strings.Contains(nameLower, "glass") || strings.Contains(nameLower, "lens") {
+				mat.AlphaMode = string(gltf.AlphaBlend)
+				mat.PBR.Alpha = min(max(1.0-transmission*0.84, 0.14), 0.45)
+				if mat.PBR.Roughness > 0.12 {
+					mat.PBR.Roughness = 0.08
+				}
+			}
+		}
+		if strings.HasPrefix(strings.ToLower(name), "window_lit") && mat.EmissiveTexIdx >= 0 {
+			mat.PBR.BaseColor = math3d.Vec3{X: 0.07, Y: 0.10, Z: 0.15}
+			mat.PBR.Roughness = 0.08
+			mat.PBR.Metallic = 0.12
+		}
+		out.Materials[matBase+i] = mat
+	}
+
+	// 3. Meshes
+	var u32 [4]byte
+	var primHdr [38]byte
+	readF32Slice := func(count int) ([]float32, error) {
+		raw := make([]byte, count*4)
+		if _, err := io.ReadFull(br, raw); err != nil {
+			return nil, err
+		}
+		res := make([]float32, count)
+		for i := range count {
+			res[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+		}
+		return res, nil
+	}
+	for mi := range numMeshes {
+		if _, err := io.ReadFull(br, u32[:]); err != nil {
+			return fmt.Errorf("read mesh %d prim count: %w", mi, err)
+		}
+		numPrims := int(binary.LittleEndian.Uint32(u32[:]))
+		var sm streetMesh
+		for pi := range numPrims {
+			if _, err := io.ReadFull(br, primHdr[:]); err != nil {
+				return fmt.Errorf("read mesh %d prim %d hdr: %w", mi, pi, err)
+			}
+			localMatID := int(int32(binary.LittleEndian.Uint32(primHdr[0:4])))
+			lmin := math3d.Vec3{X: readF32(primHdr[:], 4), Y: readF32(primHdr[:], 8), Z: readF32(primHdr[:], 12)}
+			lmax := math3d.Vec3{X: readF32(primHdr[:], 16), Y: readF32(primHdr[:], 20), Z: readF32(primHdr[:], 24)}
+			numVerts := int(binary.LittleEndian.Uint32(primHdr[28:32]))
+			numIndices := int(binary.LittleEndian.Uint32(primHdr[32:36]))
+			hasNormals := primHdr[36] != 0
+			hasUVs := primHdr[37] != 0
+
+			posF, err := readF32Slice(numVerts * 3)
+			if err != nil {
+				return fmt.Errorf("read mesh %d prim %d pos: %w", mi, pi, err)
+			}
+			pos := make([]math3d.Vec3, numVerts)
+			for v := range numVerts {
+				pos[v] = math3d.Vec3{X: posF[v*3], Y: posF[v*3+1], Z: posF[v*3+2]}
+			}
+
+			var nrm []math3d.Vec3
+			if hasNormals {
+				nrmF, err := readF32Slice(numVerts * 3)
+				if err != nil {
+					return fmt.Errorf("read mesh %d prim %d nrm: %w", mi, pi, err)
+				}
+				nrm = make([]math3d.Vec3, numVerts)
+				for v := range numVerts {
+					nrm[v] = math3d.Vec3{X: nrmF[v*3], Y: nrmF[v*3+1], Z: nrmF[v*3+2]}
+				}
+			}
+
+			var uv []math3d.Vec2
+			if hasUVs {
+				uvF, err := readF32Slice(numVerts * 2)
+				if err != nil {
+					return fmt.Errorf("read mesh %d prim %d uv: %w", mi, pi, err)
+				}
+				uv = make([]math3d.Vec2, numVerts)
+				for v := range numVerts {
+					uv[v] = math3d.Vec2{X: uvF[v*2], Y: uvF[v*2+1]}
+				}
+			}
+
+			var idx []uint32
+			if numIndices > 0 {
+				rawIdx := make([]byte, numIndices*4)
+				if _, err := io.ReadFull(br, rawIdx); err != nil {
+					return fmt.Errorf("read mesh %d prim %d idx: %w", mi, pi, err)
+				}
+				idx = make([]uint32, numIndices)
+				for k := range numIndices {
+					idx[k] = binary.LittleEndian.Uint32(rawIdx[k*4 : k*4+4])
+				}
+			}
+
+			matID := -1
+			matLower := ""
+			if localMatID >= 0 && matBase+localMatID < len(out.Materials) {
+				matID = matBase + localMatID
+				matLower = strings.ToLower(out.Materials[matID].Name)
+			}
+
+			if meshBase == 0 {
+				minCrossSq := float32(0)
+				if strings.Contains(matLower, "kei_car") || strings.Contains(matLower, "car_") {
+					minCrossSq = 2.5e-5
+				} else if strings.Contains(matLower, "flower_") {
+					minCrossSq = 9.0e-6
+				}
+				if minCrossSq > 0 {
+					triCount := len(pos) / 3
+					if len(idx) > 0 {
+						triCount = len(idx) / 3
+					}
+					kept := make([]uint32, 0, triCount*3)
+					for t := range triCount {
+						var i0, i1, i2 uint32
+						if len(idx) > 0 {
+							i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+						} else {
+							i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+						}
+						if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+							continue
+						}
+						p0, p1, p2 := pos[i0], pos[i1], pos[i2]
+						if p1.Sub(p0).Cross(p2.Sub(p0)).LenSq() >= minCrossSq {
+							kept = append(kept, i0, i1, i2)
+						}
+					}
+					if len(kept) == 0 {
+						continue
+					}
+					idx = kept
+				}
+			}
+
+			sm.Primitives = append(sm.Primitives, streetPrimitive{
+				Mesh: render3d.Mesh{
+					Positions: pos,
+					Normals:   nrm,
+					UVs:       uv,
+					Indices:   idx,
+				},
+				MaterialID: matID,
+				LocalMin:   lmin,
+				LocalMax:   lmax,
+			})
+		}
+		out.Meshes[meshBase+mi] = sm
+	}
+
+	// 4. Instances
+	var instRec [69]byte
+	for i := range numInstances {
+		if _, err := io.ReadFull(br, instRec[:]); err != nil {
+			return fmt.Errorf("read instance %d: %w", i, err)
+		}
+		localMeshID := int(binary.LittleEndian.Uint32(instRec[0:4]))
+		tier := instRec[4]
+		var world math3d.Mat4
+		for k := range 16 {
+			world[k] = readF32(instRec[:], 5+k*4)
+		}
+		globalMeshID := meshBase + localMeshID
+		if globalMeshID < 0 || globalMeshID >= len(out.Meshes) {
+			continue
+		}
+		sm := out.Meshes[globalMeshID]
+		if len(sm.Primitives) == 0 {
+			continue
+		}
+		wmin := math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32}
+		wmax := math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32}
+		for _, p := range sm.Primitives {
+			pmin, pmax := transformAABB(world, p.LocalMin, p.LocalMax)
+			wmin = math3d.Vec3{X: min(wmin.X, pmin.X), Y: min(wmin.Y, pmin.Y), Z: min(wmin.Z, pmin.Z)}
+			wmax = math3d.Vec3{X: max(wmax.X, pmax.X), Y: max(wmax.Y, pmax.Y), Z: max(wmax.Z, pmax.Z)}
+		}
+		out.Instances = append(out.Instances, streetInstance{
+			MeshID:     globalMeshID,
+			DetailTier: tier,
+			World:      world,
+			WorldMin:   wmin,
+			WorldMax:   wmax,
+		})
+	}
+
+	return nil
 }
 
 func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) error {

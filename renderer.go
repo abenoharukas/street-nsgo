@@ -369,13 +369,18 @@ fn fs_lamp(in: VertexOut) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
 	let lit = shade_street_surface(in, texel);
 	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
-	let dist = length(camera.eye.xyz - in.world_pos * camera.eye.w);
+	let to_cam = camera.eye.xyz - in.world_pos * camera.eye.w;
+	let dist = length(to_cam);
+	let view_dir = to_cam / max(dist, 0.001);
+	let facing = clamp(abs(dot(normalize(in.world_normal), view_dir)), 0.0, 1.0);
 	let fog_t = select(
 		0.0,
 		clamp((dist - atmo.params.x) / max(atmo.params.y - atmo.params.x, 1.0), 0.0, 0.86),
 		atmo.params.w > 0.5,
 	);
-	let glow = vec3<f32>(1.0, 0.86, 0.62) * (night_t * 4.0 * (1.0 - fog_t));
+	let rim_amber = vec3<f32>(1.0, 0.50, 0.12);
+	let core_gold = vec3<f32>(1.0, 0.82, 0.44);
+	let glow = mix(rim_amber, core_gold, facing * facing) * (night_t * 2.9 * (1.0 - fog_t));
 	return vec4<f32>(lit.rgb + glow, 1.0);
 }
 `
