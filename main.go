@@ -35,8 +35,8 @@ const (
 	flyCoastAccel        = 5.0
 	pitchLimitRad        = math.Pi/2 - 0.08
 	spaceDoubleTapWindow = 400 * time.Millisecond
-	camNearPlane         = 0.5
-	camFarPlane          = 6000.0
+	camNearPlane         = 0.85
+	camFarPlane          = 3500.0
 )
 
 // flyCamera implements the Web-parity Minecraft-style first-person controller:

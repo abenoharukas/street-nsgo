@@ -1367,7 +1367,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		DepthStencil: &gpu.DepthStencilState{
 			Format:       sceneDepthFmt,
 			DepthWrite:   false,
-			DepthCompare: gpu.CompareLessEqual,
+			DepthCompare: gpu.CompareLess,
 		},
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,

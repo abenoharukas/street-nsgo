@@ -223,6 +223,7 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 				highriseErr = fmt.Errorf("highrise glb: %w", err)
 				return
 			}
+			deZFightHighriseScene(sc)
 			highriseSc = sc
 		}()
 	}
@@ -399,6 +400,85 @@ func appendSubScene(out, src *streetScene) {
 			inst.MeshID += meshBase
 		}
 		out.Instances = append(out.Instances, inst)
+	}
+}
+
+// deZFightHighriseScene applies tiny (4-8mm) deterministic geometric offsets to
+// known coplanar junctions in highrise_house.glb (podium mullions on floor slabs,
+// crossing diagonal diamond-grid beams, and arch spandrel seams) to eliminate
+// distance Z-fighting without altering visual proportions.
+func deZFightHighriseScene(sc *streetScene) {
+	if sc == nil {
+		return
+	}
+	for mi := range sc.Meshes {
+		sm := &sc.Meshes[mi]
+		for pi := range sm.Primitives {
+			p := &sm.Primitives[pi]
+			if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
+				continue
+			}
+			matName := sc.Materials[p.MaterialID].Name
+			pos := p.Mesh.Positions
+			if len(pos) < 3 {
+				continue
+			}
+			switch matName {
+			case "LouvreMetal":
+				// Lift podium mullions/railings +8mm off coplanar Concrete floor slabs (y=8,14,20,26).
+				for i := range pos {
+					pos[i].Y += 0.008
+				}
+			case "Spandrel":
+				// Offset Spandrel slightly (+4mm) where it meets Concrete floor slabs at y=26 and y=38.
+				for i := range pos {
+					if math.Abs(float64(pos[i].Y-26.0)) < 0.02 || math.Abs(float64(pos[i].Y-38.0)) < 0.02 {
+						pos[i].Y += 0.004
+					}
+				}
+			case "PodiumDiamondWhite":
+				// Separate crossing '/' and '\' diagonal beams by 8mm along their face normal
+				// so beam intersections never Z-fight at grazing or far distances.
+				idx := p.Mesh.Indices
+				if len(idx) == 0 {
+					for t := 0; t+2 < len(pos); t += 3 {
+						v0, v1, v2 := pos[t], pos[t+1], pos[t+2]
+						e1 := v1.Sub(v0)
+						e2 := v2.Sub(v0)
+						fn := e1.Cross(e2)
+						if fn.LenSq() < 1e-8 {
+							continue
+						}
+						fn = fn.Norm()
+						edge := e1
+						if e2.LenSq() > edge.LenSq() {
+							edge = e2
+						}
+						lean := edge.Y * (edge.X + edge.Z)
+						bias := float32(0.004)
+						if lean < 0 {
+							bias = -0.004
+						}
+						off := fn.Scale(bias)
+						pos[t] = v0.Add(off)
+						pos[t+1] = v1.Add(off)
+						pos[t+2] = v2.Add(off)
+					}
+				} else {
+					nrm := p.Mesh.Normals
+					for i := range pos {
+						if i < len(nrm) && nrm[i].LenSq() > 1e-6 {
+							n := nrm[i].Norm()
+							bias := float32(0.004)
+							if n.Y < 0 {
+								bias = -0.004
+							}
+							pos[i] = pos[i].Add(n.Scale(bias))
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
