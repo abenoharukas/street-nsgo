@@ -25,7 +25,7 @@ var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(3) @binding(9) var normal_tex: texture_2d<f32>;
 @group(3) @binding(10) var mr_tex: texture_2d<f32>;
-` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + `
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + HighriseLightWGSLAt(baseColorGroup, 11, 12) + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -144,11 +144,19 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 		dist,
 	);
 
+	let house_lit = eval_highrise_lights(
+		in.world_pos,
+		mapped_n,
+		view_dir,
+		eff_base,
+		in.mat_id,
+	);
+
 	let em_raw = pbr_draw.emissive_cutoff.rgb * em_texel.rgb * atmo.fog_color.w;
 	let em_luma = dot(em_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
 	let em_soft = em_raw / (1.0 + em_luma * 0.42 * night_t);
 
-	var lit = direct_lit + ibl_lit + stack_lit + street_lit + corridor_gi + em_soft;
+	var lit = direct_lit + ibl_lit + stack_lit + street_lit + corridor_gi + house_lit + em_soft;
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
 	let exposed = lit * atmo.params.z;
@@ -787,13 +795,6 @@ type occluderCell struct {
 	triCount int
 }
 
-type ssrDepthCell struct {
-	mesh     *render3d.GPUMesh
-	worldMin math3d.Vec3
-	worldMax math3d.Vec3
-	triCount int
-}
-
 type stackLightEntry struct {
 	paletteSlot  int
 	baseMat      render3d.PBRMaterial
@@ -867,13 +868,13 @@ type Renderer struct {
 	megaBatch           *render3d.StaticMegaBatch
 	drawTexGroups       []*gpu.BindGroup
 	shadowGrid          *render3d.StaticShadowGrid
-	ssrRayCells         []ssrDepthCell
-	ssrOccExtraCells    []ssrDepthCell
+	ssrRayGrid          *render3d.StaticDepthGrid
 	occ                 *render3d.OcclusionBuffer
 	occluders           []occluderCell
 	visOcc              []render3d.Occluder
 	stackSys            *stackLightSystem
 	streetSys           *streetLightSystem
+	highriseSys         *highriseLightSystem
 	stackLights         []stackLightEntry
 	stackLightsReady    bool
 	lastStackLightHour  float64
@@ -1024,6 +1025,10 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("street light system: %w", err)
 	}
+	r.highriseSys, err = NewHighriseLightSystem(cx, dev)
+	if err != nil {
+		return fmt.Errorf("highrise light system: %w", err)
+	}
 
 	r.texLayout, err = dev.CreateBindGroupLayoutDesc(cx, gpu.BindGroupLayoutDesc{
 		Label: "street.tex_env_csm",
@@ -1039,6 +1044,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 8, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
 			{Binding: 9, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
 			{Binding: 10, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 11, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
+			{Binding: 12, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
 		},
 		Retained: true,
 	})
@@ -1097,6 +1104,8 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 8, Buffer: r.streetSys.Buffer(), Size: StreetLightUniformSize},
 			{Binding: 9, Texture: r.flatNormTex.Texture()},
 			{Binding: 10, Texture: r.whiteLinearTex.Texture()},
+			{Binding: 11, Texture: r.highriseSys.Texture()},
+			{Binding: 12, Buffer: r.highriseSys.Buffer(), Size: HighriseLightUniformSize},
 		},
 	})
 	if err != nil {
@@ -1628,6 +1637,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	if r.stackSys != nil {
 		r.stackSys.BuildFromScene(r.scene)
 	}
+	if r.highriseSys != nil {
+		r.highriseSys.BuildFromScene(r.scene)
+	}
 	if r.streetSys != nil {
 		r.streetSys.BuildFromScene(r.scene)
 	}
@@ -1711,6 +1723,8 @@ func (r *Renderer) ensurePairBG(key texPairKey) *gpu.BindGroup {
 			{Binding: 8, Buffer: r.streetSys.Buffer(), Size: StreetLightUniformSize},
 			{Binding: 9, Texture: normT},
 			{Binding: 10, Texture: mrT},
+			{Binding: 11, Texture: r.highriseSys.Texture()},
+			{Binding: 12, Buffer: r.highriseSys.Buffer(), Size: HighriseLightUniformSize},
 		},
 	})
 	if err != nil {
@@ -1722,7 +1736,7 @@ func (r *Renderer) ensurePairBG(key texPairKey) *gpu.BindGroup {
 }
 
 const (
-	streetCatStructural uint8 = iota
+	streetCatStructural uint16 = iota
 	streetCatWetGround
 	streetCatFoliage
 	streetCatFlower
@@ -1791,10 +1805,6 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			continue
 		}
 		isTower := instIdx >= r.scene.TowerInstStart
-		instTier := inst.DetailTier
-		if isTower {
-			instTier = 0
-		}
 		sm := &r.scene.Meshes[inst.MeshID]
 		for _, p := range sm.Primitives {
 			if len(p.Mesh.Positions) < 3 {
@@ -1819,7 +1829,6 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					T3: int32(mat.MRTexIdx),
 				}
 				nl := strings.ToLower(mat.Name)
-				isLantern := false
 				if mat.AlphaMode == "BLEND" {
 					if strings.Contains(nl, "halo") || strings.Contains(nl, "glow") {
 						pipeKind = render3d.StaticPipeAdditive
@@ -1830,17 +1839,12 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					pipeKind = render3d.StaticPipeAlphaMask
 				} else if strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") {
 					pipeKind = render3d.StaticPipeCustom0
-					isLantern = true
 				} else if strings.Contains(nl, "warm_lamp") {
 					pipeKind = render3d.StaticPipeCustom1
 				} else if _, ok := windowParallaxMode(mat.Name); ok {
 					pipeKind = render3d.StaticPipeCustom2
 				} else if mat.DoubleSide {
 					pipeKind = render3d.StaticPipeDoubleSided
-				}
-				if mat.PBR.Emissive.LenSq() > 0.01 || mat.EmissiveTexIdx >= 0 || isLantern ||
-					strings.Contains(nl, "shop3d") || strings.Contains(nl, "lamp") {
-					flags |= render3d.StaticFlagEmissive
 				}
 				if !isTower {
 					isWet := (pipeKind == render3d.StaticPipeOpaque || pipeKind == render3d.StaticPipeDoubleSided) && isWetCoatSurface(nl)
@@ -1879,7 +1883,6 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 				MaterialSlot: slot,
 				Pipeline:     pipeKind,
 				Category:     cat,
-				DetailTier:   instTier,
 				Flags:        flags,
 				Textures:     texKey,
 				CellX:        cellX,
@@ -1893,13 +1896,12 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		r.megaBatch = nil
 	}
 	mega, err := render3d.BuildStaticMegaBatch(r.cx, r.dev, sources, render3d.StaticMegaBatchOptions{
-		Label:               "street.mega",
-		PageBytes:           render3d.DefaultStaticMegaPageBytes,
-		CellX:               36.0,
-		CellZ:               64.0,
-		CellOffsetX:         18.0,
-		SmallTextureMaxTris: 1200,
-		Retained:            true,
+		Label:       "street.mega",
+		PageBytes:   render3d.DefaultStaticMegaPageBytes,
+		CellX:       36.0,
+		CellZ:       64.0,
+		CellOffsetX: 18.0,
+		Retained:    true,
 	})
 	if err != nil {
 		fmt.Printf("BuildStaticMegaBatch err: %v\n", err)
@@ -2242,67 +2244,15 @@ func (r *Renderer) buildMergedShadowCells(cellSize float32) {
 	r.shadowReady = false
 }
 
-// buildSSRDepthCells pre-merges world-space static geometry into 48m×48m depth-only cells
-// so moving-camera SSR depth updates submit ~40 draw calls instead of ~4,300 unmerged draws.
+// buildSSRDepthCells delegates to render3d.BuildStaticDepthGrid so moving-camera SSR depth
+// updates submit ~40 frustum-culled 48m×48m cells instead of ~4,300 unmerged draws.
 func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 	if r.dev == nil || r.scene == nil || cellSize <= 0 {
 		return
 	}
-	type cellKey struct{ gx, gz int32 }
-	type cellAcc struct {
-		positions []math3d.Vec3
-		indices   []uint32
-		wmin      math3d.Vec3
-		wmax      math3d.Vec3
-	}
-	invCell := 1.0 / float64(cellSize)
-	rayMap := make(map[cellKey]*cellAcc, 128)
-	occMap := make(map[cellKey]*cellAcc, 64)
-
-	addTri := func(dst map[cellKey]*cellAcc, wp0, wp1, wp2 math3d.Vec3) {
-		cxp := float64(wp0.X+wp1.X+wp2.X) * (1.0 / 3.0)
-		czp := float64(wp0.Z+wp1.Z+wp2.Z) * (1.0 / 3.0)
-		if cxp < -480.0 || cxp > 480.0 || czp < -220.0 || czp > 720.0 {
-			return
-		}
-		key := cellKey{
-			gx: int32(math.Floor(cxp * invCell)),
-			gz: int32(math.Floor(czp * invCell)),
-		}
-		acc := dst[key]
-		if acc == nil {
-			acc = &cellAcc{
-				wmin: math3d.Vec3{X: math.MaxFloat32, Y: math.MaxFloat32, Z: math.MaxFloat32},
-				wmax: math3d.Vec3{X: -math.MaxFloat32, Y: -math.MaxFloat32, Z: -math.MaxFloat32},
-			}
-			dst[key] = acc
-		}
-		base := uint32(len(acc.positions))
-		acc.positions = append(acc.positions, wp0, wp1, wp2)
-		acc.indices = append(acc.indices, base, base+1, base+2)
-		for _, wp := range [3]math3d.Vec3{wp0, wp1, wp2} {
-			if wp.X < acc.wmin.X {
-				acc.wmin.X = wp.X
-			}
-			if wp.Y < acc.wmin.Y {
-				acc.wmin.Y = wp.Y
-			}
-			if wp.Z < acc.wmin.Z {
-				acc.wmin.Z = wp.Z
-			}
-			if wp.X > acc.wmax.X {
-				acc.wmax.X = wp.X
-			}
-			if wp.Y > acc.wmax.Y {
-				acc.wmax.Y = wp.Y
-			}
-			if wp.Z > acc.wmax.Z {
-				acc.wmax.Z = wp.Z
-			}
-		}
-	}
-
 	const minRayCrossSq = 0.0016 // >= 0.02 m² (~14cm×28cm) for SSR raymarch hits
+	sources := make([]render3d.StaticDepthSource, 0, len(r.scene.Instances))
+
 	for instIdx, inst := range r.scene.Instances {
 		if inst.MeshID < 0 || inst.MeshID >= len(r.scene.Meshes) {
 			continue
@@ -2310,8 +2260,6 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 		isTower := instIdx >= r.scene.TowerInstStart
 		sm := r.scene.Meshes[inst.MeshID]
 		for _, p := range sm.Primitives {
-			skipRay := false
-			isHeavyProp := false
 			if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
 				mat := r.scene.Materials[p.MaterialID]
 				if mat.AlphaMode == "BLEND" {
@@ -2319,10 +2267,10 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 				}
 				nl := strings.ToLower(mat.Name)
 				if !isTower && (isWetCoatSurface(nl) || strings.Contains(nl, "road_paint") || strings.Contains(nl, "tactile") || strings.Contains(nl, "ground") || strings.Contains(nl, "terrain") || strings.Contains(nl, "drain_grate")) {
-					skipRay = true
+					continue
 				}
 				if strings.Contains(nl, "flower") || strings.Contains(nl, "foliage") || strings.Contains(nl, "hedge") || strings.Contains(nl, "kei_car") || strings.Contains(nl, "car_") {
-					isHeavyProp = true
+					continue
 				}
 			}
 			pos := p.Mesh.Positions
@@ -2334,6 +2282,7 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 			if len(idx) == 0 {
 				triCount = len(pos) / 3
 			}
+			kept := make([]uint32, 0, triCount*3)
 			for t := range triCount {
 				var i0, i1, i2 uint32
 				if len(idx) > 0 {
@@ -2347,49 +2296,51 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 				wp0 := inst.World.TransformPoint(pos[i0])
 				wp1 := inst.World.TransformPoint(pos[i1])
 				wp2 := inst.World.TransformPoint(pos[i2])
-				crossSq := wp1.Sub(wp0).Cross(wp2.Sub(wp0)).LenSq()
-				if !skipRay && !isHeavyProp && crossSq >= minRayCrossSq {
-					// Also skip horizontal buried roadbed slabs right under the Shotengai street so grazing SSR rays never self-hit subgrades.
-					crossVec := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
-					isFlatRoadbed := !isTower &&
-						math.Abs(float64(wp0.X)) < 11.5 &&
-						float64(crossVec.Y*crossVec.Y) > 0.82*float64(crossSq) &&
-						math.Abs(float64(wp0.Y-(2.0+(wp0.Z-88.0)*0.076))) < 1.6
-					if !isFlatRoadbed {
-						addTri(rayMap, wp0, wp1, wp2)
-					}
+				crossVec := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+				crossSq := crossVec.LenSq()
+				if crossSq < minRayCrossSq {
+					continue
+				}
+				// Skip horizontal buried roadbed slabs right under the Shotengai street so grazing SSR rays never self-hit subgrades.
+				isFlatRoadbed := !isTower &&
+					math.Abs(float64(wp0.X)) < 11.5 &&
+					float64(crossVec.Y*crossVec.Y) > 0.82*float64(crossSq) &&
+					math.Abs(float64(wp0.Y-(2.0+(wp0.Z-88.0)*0.076))) < 1.6
+				if !isFlatRoadbed {
+					kept = append(kept, i0, i1, i2)
 				}
 			}
+			if len(kept) == 0 {
+				continue
+			}
+			sources = append(sources, render3d.StaticDepthSource{
+				Mesh: render3d.Mesh{
+					Positions: pos,
+					Indices:   kept,
+				},
+				World: inst.World,
+			})
 		}
 	}
 
-	uploadCells := func(src map[cellKey]*cellAcc, prefix string) []ssrDepthCell {
-		out := make([]ssrDepthCell, 0, len(src))
-		for key, acc := range src {
-			if len(acc.indices) == 0 {
-				continue
-			}
-			gm, err := render3d.UploadMesh(r.cx, r.dev, render3d.Mesh{
-				Positions: acc.positions,
-				Indices:   acc.indices,
-			}, render3d.MeshUpload{
-				Label:    fmt.Sprintf("street.%s_%d_%d", prefix, key.gx, key.gz),
-				Retained: true,
-			})
-			if err != nil {
-				continue
-			}
-			out = append(out, ssrDepthCell{
-				mesh:     gm,
-				worldMin: acc.wmin,
-				worldMax: acc.wmax,
-				triCount: len(acc.indices) / 3,
-			})
-		}
-		return out
+	if r.ssrRayGrid != nil {
+		_ = r.ssrRayGrid.Close()
+		r.ssrRayGrid = nil
 	}
-	r.ssrRayCells = uploadCells(rayMap, "ssr_ray")
-	r.ssrOccExtraCells = uploadCells(occMap, "ssr_occ")
+	grid, err := render3d.BuildStaticDepthGrid(r.cx, r.dev, sources, render3d.StaticDepthGridOptions{
+		Label:    "street.ssr_ray",
+		CellSize: cellSize,
+		WorldBounds: math3d.AABB{
+			Min: math3d.Vec3{X: -480.0, Y: -1000.0, Z: -220.0},
+			Max: math3d.Vec3{X: 480.0, Y: 1000.0, Z: 720.0},
+		},
+		Retained: true,
+	})
+	if err != nil {
+		fmt.Printf("BuildStaticDepthGrid err: %v\n", err)
+		return
+	}
+	r.ssrRayGrid = grid
 	r.ssrDepthReady = false
 }
 
@@ -2623,6 +2574,9 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			} else if intensity <= 0.001 || nightGlow <= 0.005 {
 				mat.BaseColor = sl.baseMat.BaseColor.Scale(0.16)
 				mat.Emissive = math3d.Vec3{}
+			} else if strings.HasPrefix(sl.matName, "CeilingLight_") || strings.HasPrefix(sl.matName, "PodiumCeilingLight_") {
+				emScale := float32(intensity) * 2.2
+				mat.Emissive = sl.baseEmissive.Scale(emScale)
 			} else {
 				emScale := float32(intensity) * 0.55 / 1.25
 				mat.Emissive = sl.baseEmissive.Scale(emScale)
@@ -2636,6 +2590,9 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		}
 		if r.stackSys != nil {
 			r.stackSys.Update(r.dev, hour, atmo)
+		}
+		if r.highriseSys != nil {
+			r.highriseSys.Update(r.dev, hour, atmo)
 		}
 		r.stackLightsReady = true
 		r.lastStackLightHour = hour
@@ -2739,17 +2696,12 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 
 			r.megaBatch.FilterVisible(render3d.StaticCullParams{
-				ViewProj:                viewProj,
-				Eye:                     eye,
-				TierMaxDist:             [render3d.MaxStaticDetailTiers]float32{0, 220, 95, 95},
-				CategoryMaxDist:         streetCategoryMaxDist,
-				MinScreenRatio:          0.0085,
-				SmallRadiusMax:          2.8,
-				SmallMinDist:            70.0,
-				SmallEmissiveRadiusMax:  0.75,
-				SmallEmissiveMaxDist:    115.0,
-				EmissiveExemptPipelines: 1<<render3d.StaticPipeCustom0 | 1<<render3d.StaticPipeCustom1,
-				Occluder:                activeOcc,
+				ViewProj:        viewProj,
+				Eye:             eye,
+				CategoryMaxDist: streetCategoryMaxDist,
+				MinScreenRatio:  0.0085,
+				MinScreenDist:   70.0,
+				Occluder:        activeOcc,
 			}, &r.visSet)
 
 			r.cachedWetGnd = r.cachedWetGnd[:0]
@@ -2794,7 +2746,6 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			curVP := cam.ViewProj()
 			camMoved := !r.ssrDepthReady || curVP != r.lastSSRVP
 			if camMoved && r.ssrDepthPipe != nil && r.ssrDepthPipe.Valid() {
-				ssrFrustum := cam.Frustum()
 				// 1. Half-res raymarch depth from merged 48m world-space cells (excludes road ribbons).
 				dp := frame.BeginRenderPass(gpu.RenderPassDesc{
 					Label: "street.ssr_ray_depth",
@@ -2808,13 +2759,10 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				if dp != nil {
 					dp.SetPipeline(r.ssrDepthPipe)
 					dp.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
-					for i := range r.ssrRayCells {
-						c := &r.ssrRayCells[i]
-						if !ssrFrustum.IntersectsAABB(math3d.AABB{Min: c.worldMin, Max: c.worldMax}) {
-							continue
-						}
-						c.mesh.Draw(dp)
-					}
+					r.ssrRayGrid.ForEachVisible(curVP, false, func(c render3d.StaticDepthCell) bool {
+						c.Mesh.Draw(dp)
+						return true
+					})
 					dp.End()
 				}
 				// 2. Half-res foreground occlusion depth using the exact mega-buffered scene geometry (+0.00025*w bias).

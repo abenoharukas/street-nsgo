@@ -13,8 +13,8 @@ import (
 	"github.com/nsgo-dev/nsgo/gpu"
 )
 
-// AtmosphereUniformSize is the byte size of the [AtmosphereUniform] GPU block (12 vec4<f32> = 192 bytes).
-const AtmosphereUniformSize = 192
+// AtmosphereUniformSize is the byte size of the [AtmosphereUniform] GPU block (20 vec4<f32> = 320 bytes).
+const AtmosphereUniformSize = 320
 
 // AtmospherePreset names a curated time-of-day bookmark along a 24-hour cycle.
 type AtmospherePreset struct {
@@ -43,22 +43,35 @@ type AtmosphereKeyframe struct {
 
 // AtmosphereState is the evaluated linear-RGB lighting and sky state for a specific hour of day.
 type AtmosphereState struct {
-	Zenith        math3d.Vec3
-	MidSky        math3d.Vec3
-	Horizon       math3d.Vec3
-	GlowColor     math3d.Vec3
-	SunColor      math3d.Vec3
-	HemiSky       math3d.Vec3
-	HemiGround    math3d.Vec3
-	FogColor      math3d.Vec3
-	HemiIntensity float32
-	EnvIntensity  float32
-	GlowStrength  float32
-	SunDir        math3d.Vec3 // unit vector pointing toward the sun (or moon at night)
-	SunIntensity  float32
-	SunDisc       float32
-	NightGlow     float32
-	Exposure      float64
+	Zenith            math3d.Vec3
+	MidSky            math3d.Vec3
+	Horizon           math3d.Vec3
+	GlowColor         math3d.Vec3
+	SunColor          math3d.Vec3
+	HemiSky           math3d.Vec3
+	HemiGround        math3d.Vec3
+	FogColor          math3d.Vec3
+	HemiIntensity     float32
+	EnvIntensity      float32
+	GlowStrength      float32
+	SunDir            math3d.Vec3 // unit vector pointing toward the sun (or moon at night)
+	SunIntensity      float32
+	SunDisc           float32
+	NightGlow         float32
+	Exposure          float64
+	SkySunDir         math3d.Vec3 // anchored to western sunset azimuth below -2 deg for afterglow
+	MoonDir           math3d.Vec3
+	CloudTint         math3d.Vec3
+	FireCloudColor    math3d.Vec3
+	FireCloudGold     math3d.Vec3
+	CloudShadowColor  math3d.Vec3
+	RoseColor         math3d.Vec3
+	AfterglowStrength float32
+	MoonVisibility    float32
+	StarIntensity     float32
+	FireCloudStrength float32
+	Tyndall           float32
+	ElevDeg           float32
 }
 
 // DefaultAtmospherePresets returns five curated times of day (Dawn, Day, Sunset, Blue Hour, Night).
@@ -216,23 +229,75 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 	nightGlow := 1.0 - atmoSmoothstep(-10.0, 12.0, elevDeg)
 	scaledNightGlow := float32(nightGlow * 1.25)
 
+	// WebGPU-matched sky parameters: horizon afterglow, stars, moon, 2-layer clouds & Tyndall beams.
+	nightF := 1.0 - atmoSmoothstep(-10.0, 12.0, elevDeg)
+	deepNightF := 1.0 - atmoSmoothstep(-14.0, -3.5, elevDeg)
+	blueHourF := atmoSmoothstep(-11.0, -5.0, elevDeg) * (1.0 - atmoSmoothstep(-5.0, 2.0, elevDeg))
+	dawnDuskGlow := atmoSmoothstep(-9.0, 2.0, elevDeg) * (1.0 - atmoSmoothstep(2.0, 16.0, elevDeg))
+	fireCloudF := dawnDuskGlow * (1.0 - deepNightF*0.70)
+	afterglow := math.Min(0.94, math.Max(0.0, dawnDuskGlow*0.92+blueHourF*0.62))
+	moonUpF := atmoSmoothstep(-4.0, 8.0, -elevDeg)
+	moonVis := float32(moonUpF * (1.0 - blueHourF*0.55))
+
+	skySunDir := sunDir
+	if elevDeg <= -2.0 {
+		westEl := -2.0 * math.Pi / 180.0
+		westAz := -102.0 * math.Pi / 180.0
+		skySunDir = math3d.Vec3{
+			X: float32(math.Cos(westEl) * math.Sin(westAz)),
+			Y: float32(math.Sin(westEl)),
+			Z: float32(-math.Cos(westEl) * math.Cos(westAz)),
+		}.Norm()
+	}
+
+	lerpV3 := func(a, b math3d.Vec3, f float32) math3d.Vec3 {
+		return math3d.Vec3{
+			X: a.X + (b.X-a.X)*f,
+			Y: a.Y + (b.Y-a.Y)*f,
+			Z: a.Z + (b.Z-a.Z)*f,
+		}
+	}
+	glowCol := lerpHex(k0.GlowColor, k1.GlowColor)
+	warmF := math.Max(0.0, math.Min(1.0, 1.0-math.Abs(elevDeg-8.0)/18.0)) * (1.0 - nightF*0.7)
+	cloudTint := lerpV3(atmoParseHexLinear("f8fbff"), glowCol, float32(warmF*0.45))
+	cloudTint = lerpV3(cloudTint, atmoParseHexLinear("344870"), float32(math.Min(1.0, deepNightF)*0.72))
+	cloudTint = lerpV3(cloudTint, atmoParseHexLinear("5a76ad"), float32(blueHourF*0.78))
+
+	fireCol := lerpV3(atmoParseHexLinear("ff5d30"), atmoParseHexLinear("d45a6e"), float32(blueHourF*0.65))
+	fireGold := lerpV3(atmoParseHexLinear("ffd67a"), atmoParseHexLinear("f0925c"), float32(blueHourF*0.72))
+	cloudShadow := lerpV3(atmoParseHexLinear("2c354c"), atmoParseHexLinear("182138"), float32(blueHourF*0.75))
+	roseCol := atmoParseHexLinear("e38578")
+
 	return AtmosphereState{
-		Zenith:        lerpHex(k0.Zenith, k1.Zenith),
-		MidSky:        lerpHex(k0.MidSky, k1.MidSky),
-		Horizon:       lerpHex(k0.Horizon, k1.Horizon),
-		GlowColor:     lerpHex(k0.GlowColor, k1.GlowColor),
-		SunColor:      lerpHex(k0.SunColor, k1.SunColor),
-		HemiSky:       lerpHex(k0.HemiSky, k1.HemiSky),
-		HemiGround:    lerpHex(k0.HemiGround, k1.HemiGround),
-		FogColor:      lerpHex(k0.FogColor, k1.FogColor),
-		HemiIntensity: k0.HemiIntensity + (k1.HemiIntensity-k0.HemiIntensity)*t,
-		EnvIntensity:  k0.EnvIntensity + (k1.EnvIntensity-k0.EnvIntensity)*t,
-		GlowStrength:  k0.GlowStrength + (k1.GlowStrength-k0.GlowStrength)*t,
-		SunDir:        sunDir,
-		SunIntensity:  sunIntensity,
-		SunDisc:       sunDisc,
-		NightGlow:     scaledNightGlow,
-		Exposure:      k0.Exposure + (k1.Exposure-k0.Exposure)*t64,
+		Zenith:            lerpHex(k0.Zenith, k1.Zenith),
+		MidSky:            lerpHex(k0.MidSky, k1.MidSky),
+		Horizon:           lerpHex(k0.Horizon, k1.Horizon),
+		GlowColor:         glowCol,
+		SunColor:          lerpHex(k0.SunColor, k1.SunColor),
+		HemiSky:           lerpHex(k0.HemiSky, k1.HemiSky),
+		HemiGround:        lerpHex(k0.HemiGround, k1.HemiGround),
+		FogColor:          lerpHex(k0.FogColor, k1.FogColor),
+		HemiIntensity:     k0.HemiIntensity + (k1.HemiIntensity-k0.HemiIntensity)*t,
+		EnvIntensity:      k0.EnvIntensity + (k1.EnvIntensity-k0.EnvIntensity)*t,
+		GlowStrength:      k0.GlowStrength + (k1.GlowStrength-k0.GlowStrength)*t,
+		SunDir:            sunDir,
+		SunIntensity:      sunIntensity,
+		SunDisc:           sunDisc,
+		NightGlow:         scaledNightGlow,
+		Exposure:          k0.Exposure + (k1.Exposure-k0.Exposure)*t64,
+		SkySunDir:         skySunDir,
+		MoonDir:           moonDir,
+		CloudTint:         cloudTint,
+		FireCloudColor:    fireCol,
+		FireCloudGold:     fireGold,
+		CloudShadowColor:  cloudShadow,
+		RoseColor:         roseCol,
+		AfterglowStrength: float32(afterglow),
+		MoonVisibility:    moonVis,
+		StarIntensity:     float32(math.Min(1.0, deepNightF)),
+		FireCloudStrength: float32(fireCloudF),
+		Tyndall:           k0.GlowStrength + (k1.GlowStrength-k0.GlowStrength)*t,
+		ElevDeg:           float32(elevDeg),
 	}
 }
 
@@ -265,12 +330,38 @@ func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Came
 		fogFar = 1600
 	}
 
-	vals := [48]float32{
-		state.FogColor.X, state.FogColor.Y, state.FogColor.Z, state.NightGlow,
+	cloudCover := float32(0.30) + rainAmount*float32(0.66)
+	cloudDarkness := rainAmount * float32(0.72)
+	clearWeight := float32(1.0) - rainAmount*float32(0.85)
+	fireStrength := state.FireCloudStrength * clearWeight
+	tyndall := state.Tyndall * clearWeight * (1.0 - rainAmount*0.74)
+	starVis := state.StarIntensity * max(float32(0.0), float32(1.0)-min(float32(1.0), cloudCover*1.1))
+
+	lerpV := func(a, b math3d.Vec3, f float32) math3d.Vec3 {
+		return math3d.Vec3{
+			X: a.X + (b.X-a.X)*f,
+			Y: a.Y + (b.Y-a.Y)*f,
+			Z: a.Z + (b.Z-a.Z)*f,
+		}
+	}
+	zenith := state.Zenith
+	midSky := state.MidSky
+	horizon := state.Horizon
+	fogCol := state.FogColor
+	if rainAmount > 0.001 {
+		zenith = lerpV(zenith, atmoParseHexLinear("1f2836"), 0.55*rainAmount)
+		midSky = lerpV(midSky, atmoParseHexLinear("344050"), 0.55*rainAmount)
+		horizon = lerpV(horizon, atmoParseHexLinear("4d5968"), 0.50*rainAmount)
+		nightF := min(float32(1.0), state.NightGlow/1.25)
+		fogCol = lerpV(fogCol, atmoParseHexLinear("4a5562"), 0.45*(1.0-nightF*0.7)*rainAmount)
+	}
+
+	vals := [80]float32{
+		fogCol.X, fogCol.Y, fogCol.Z, state.NightGlow,
 		fogNear, fogFar, exposure, fogFlag,
-		state.Zenith.X, state.Zenith.Y, state.Zenith.Z, state.EnvIntensity,
-		state.MidSky.X, state.MidSky.Y, state.MidSky.Z, state.HemiIntensity,
-		state.Horizon.X, state.Horizon.Y, state.Horizon.Z, rainAmount,
+		zenith.X, zenith.Y, zenith.Z, state.EnvIntensity,
+		midSky.X, midSky.Y, midSky.Z, state.HemiIntensity,
+		horizon.X, horizon.Y, horizon.Z, rainAmount,
 		state.GlowColor.X, state.GlowColor.Y, state.GlowColor.Z, state.GlowStrength,
 		state.HemiSky.X, state.HemiSky.Y, state.HemiSky.Z, rainTime,
 		state.HemiGround.X, state.HemiGround.Y, state.HemiGround.Z, 0,
@@ -278,6 +369,14 @@ func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Came
 		camFwd.X, camFwd.Y, camFwd.Z, 0,
 		skyRight.X, skyRight.Y, skyRight.Z, 0,
 		skyUp.X, skyUp.Y, skyUp.Z, 0,
+		state.SkySunDir.X, state.SkySunDir.Y, state.SkySunDir.Z, state.AfterglowStrength,
+		state.MoonDir.X, state.MoonDir.Y, state.MoonDir.Z, state.MoonVisibility,
+		state.SunColor.X, state.SunColor.Y, state.SunColor.Z, starVis,
+		state.CloudTint.X, state.CloudTint.Y, state.CloudTint.Z, cloudCover,
+		state.FireCloudColor.X, state.FireCloudColor.Y, state.FireCloudColor.Z, cloudDarkness,
+		state.FireCloudGold.X, state.FireCloudGold.Y, state.FireCloudGold.Z, fireStrength,
+		state.CloudShadowColor.X, state.CloudShadowColor.Y, state.CloudShadowColor.Z, tyndall,
+		state.RoseColor.X, state.RoseColor.Y, state.RoseColor.Z, 0,
 	}
 	for i, v := range vals {
 		binary.LittleEndian.PutUint32(dst[i*4:(i+1)*4], math.Float32bits(v))
@@ -299,6 +398,14 @@ struct AtmosphereUniform {
 	cam_fwd: vec4<f32>,      // xyz = camera forward
 	cam_right: vec4<f32>,    // xyz = camera right * tan(fov/2) * aspect
 	cam_up: vec4<f32>,       // xyz = camera up * tan(fov/2)
+	sky_sun_dir: vec4<f32>,  // xyz = western sunset dir, w = afterglow_strength
+	moon_dir: vec4<f32>,     // xyz = moon dir, w = moon_visibility
+	sun_color: vec4<f32>,    // rgb = sun color, w = star_intensity
+	cloud_tint: vec4<f32>,   // rgb = cloud tint, w = cloud_cover
+	fire_color: vec4<f32>,   // rgb = fire cloud color, w = cloud_darkness
+	fire_gold: vec4<f32>,    // rgb = fire cloud gold, w = fire_cloud_strength
+	cloud_shadow: vec4<f32>, // rgb = foreground cloud shadow, w = tyndall
+	rose_color: vec4<f32>,   // rgb = twilight rose arch color
 }
 `
 
@@ -380,7 +487,7 @@ fn apply_aerial_fog(lit: vec3<f32>, dist: f32, view_dir: vec3<f32>) -> vec3<f32>
 	}
 	let fog_t = clamp((dist - atmo.params.x) / max(atmo.params.y - atmo.params.x, 1.0), 0.0, 0.86);
 	let ray = -view_dir;
-	let sun_d = normalize(atmo.sun_dir.xyz);
+	let sun_d = normalize(atmo.sky_sun_dir.xyz);
 	let scatter = pow(max(dot(ray, sun_d), 0.0), 5.0) * 0.45 * atmo.glow_color.w;
 	let fog_col = atmo.fog_color.rgb + atmo.glow_color.rgb * scatter;
 	return mix(lit, fog_col, fog_t);
@@ -416,30 +523,148 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 	return out;
 }
 
+fn sky_hash2(p: vec2<f32>) -> f32 {
+	return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+fn sky_hash3(p: vec3<f32>) -> f32 {
+	return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
+}
+
+fn sky_noise(p: vec2<f32>) -> f32 {
+	let i = floor(p);
+	let f = fract(p);
+	let u = f * f * (vec2<f32>(3.0, 3.0) - f * 2.0);
+	let a = sky_hash2(i);
+	let b = sky_hash2(i + vec2<f32>(1.0, 0.0));
+	let c = sky_hash2(i + vec2<f32>(0.0, 1.0));
+	let d = sky_hash2(i + vec2<f32>(1.0, 1.0));
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn sky_fbm(p_in: vec2<f32>) -> f32 {
+	var val: f32 = 0.0;
+	var p = p_in;
+	var amp: f32 = 0.5;
+	for (var i: i32 = 0; i < 5; i = i + 1) {
+		val = val + sky_noise(p) * amp;
+		p = p * 2.03;
+		amp = amp * 0.5;
+	}
+	return val;
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 	let rd = normalize(atmo.cam_fwd.xyz + atmo.cam_right.xyz * in.ndc.x + atmo.cam_up.xyz * in.ndc.y);
-	let y = rd.y;
-	var col: vec3<f32>;
-	if (y >= 0.0) {
-		let t_mid = smoothstep(0.0, 0.22, y);
-		let t_zen = smoothstep(0.16, 0.78, y);
-		col = mix(atmo.sky_horizon.rgb, atmo.sky_mid.rgb, t_mid);
-		col = mix(col, atmo.sky_zenith.rgb, t_zen);
-	} else {
-		let t_gnd = smoothstep(0.0, 0.35, -y);
+	let up = clamp(rd.y, 0.0, 1.0);
+
+	// Base sky gradient matching WebGPU skyColorNode
+	let h_curve = pow(up, 0.44);
+	let low_mid = mix(atmo.sky_horizon.rgb, atmo.sky_mid.rgb, smoothstep(0.0, 0.35, h_curve));
+	var col = mix(low_mid, atmo.sky_zenith.rgb, smoothstep(0.28, 0.94, h_curve));
+	if (rd.y < 0.0) {
+		let t_gnd = smoothstep(0.0, 0.35, -rd.y);
 		col = mix(atmo.sky_horizon.rgb, atmo.fog_color.rgb * 0.75, t_gnd);
 	}
 
-	let sun_d = normalize(atmo.sun_dir.xyz);
-	let cos_s = max(dot(rd, sun_d), 0.0);
-	let horizon_band = exp(-abs(y) * 5.5);
-	let wide_glow = pow(cos_s, 3.5) * (0.25 + 0.65 * horizon_band) * atmo.glow_color.w;
-	let tight_glow = pow(cos_s, 48.0) * 1.1 * atmo.glow_color.w;
-	let disc = smoothstep(0.9991, 0.9997, cos_s) * 4.5 * atmo.sun_dir.w;
-	col = col + atmo.glow_color.rgb * (wide_glow + tight_glow) + vec3<f32>(1.0, 0.96, 0.88) * disc;
+	let sun_norm = normalize(atmo.sky_sun_dir.xyz);
+	let sun_dot = max(dot(rd, sun_norm), 0.0);
+	let dir_len = length(rd.xz);
+	let dir_xz = select(vec2<f32>(0.0, -1.0), rd.xz / dir_len, dir_len > 1e-4);
+	let sun_len = length(sun_norm.xz);
+	let sun_xz = select(vec2<f32>(-0.8, -0.6), sun_norm.xz / sun_len, sun_len > 1e-4);
+	let azim_raw = max(dot(dir_xz, sun_xz), 0.0);
+	let azim_glow = pow(azim_raw, 1.35);
 
-	let mapped = aces_tonemap(col * max(atmo.params.z * 0.92, 0.55));
+	// Three-stage western-horizon sunset afterglow (晚霞), never floating around the moon
+	let afterglow = atmo.sky_sun_dir.w;
+	let rose_belt = exp(up * -4.2) * (azim_raw * 0.55 + 0.45);
+	col = mix(col, atmo.rose_color.rgb, clamp(rose_belt * afterglow * 0.62, 0.0, 0.65));
+	let horizon_belt = exp(up * -9.5) * (azim_glow * 0.68 + 0.32);
+	col = mix(col, atmo.glow_color.rgb, clamp(horizon_belt * afterglow, 0.0, 0.92));
+	let gold_core = exp(up * -15.0) * pow(azim_raw, 2.2);
+	col = mix(col, atmo.fire_gold.rgb, clamp(gold_core * afterglow * 0.75, 0.0, 0.72));
+
+	// Sun disc & solar corona (only when sun is up / near horizon)
+	let cloud_cover = atmo.cloud_tint.w;
+	let sun_elev = clamp(sun_norm.y * 4.5 + 0.38, 0.0, 1.0);
+	let sun_clear = 1.0 - smoothstep(0.72, 0.98, cloud_cover);
+	let sun_term = (pow(sun_dot, 1600.0) * 14.0 * sun_clear + pow(sun_dot, 14.0) * 0.42 + pow(sun_dot, 3.8) * 0.12) * atmo.sun_dir.w;
+	col = col + atmo.sun_color.rgb * (sun_term * sun_elev);
+
+	// Twinkling stars at night
+	let star_intensity = atmo.sun_color.w;
+	let u_time = atmo.hemi_sky.w;
+	if (star_intensity > 0.01 && up > 0.03) {
+		let star_cell = floor(rd * 340.0);
+		let star_seed = sky_hash3(star_cell);
+		if (star_seed > 0.9915) {
+			let twinkle = 0.65 + sin(u_time * 2.2 + star_seed * 80.0) * 0.35;
+			let star_mask = smoothstep(0.03, 0.32, up) * (1.0 - smoothstep(0.25, 0.78, cloud_cover));
+			let star_bright = ((star_seed - 0.9915) / 0.0085) * twinkle * star_mask * star_intensity * 1.35;
+			col = col + vec3<f32>(0.88, 0.93, 1.0) * star_bright;
+		}
+	}
+
+	// Crisp lunar disc + cool subtle halo
+	let moon_vis = atmo.moon_dir.w;
+	if (moon_vis > 0.01 && up > 0.0) {
+		let moon_norm = normalize(atmo.moon_dir.xyz);
+		let moon_dist = length(rd - moon_norm);
+		let moon_clear = 1.0 - smoothstep(0.55, 0.96, cloud_cover);
+		let moon_disc = 1.0 - smoothstep(0.0040, 0.0052, moon_dist);
+		let moon_halo = exp(moon_dist * -18.0) * 0.075 + exp(moon_dist * -4.5) * 0.018;
+		col = col + vec3<f32>(0.88, 0.92, 0.98) * ((moon_disc * 1.05 + moon_halo) * moon_clear * moon_vis);
+	}
+
+	// Two-layer procedural FBM clouds (day/night clouds + fire ribbons + dark sunset silhouettes)
+	var cloud_coverage: f32 = 0.0;
+	let fire_strength = atmo.fire_gold.w;
+	let cloud_darkness = atmo.fire_color.w;
+	if (up > 0.010 && cloud_cover > 0.02) {
+		let wind_drift = vec2<f32>(u_time * 0.006, u_time * 0.0024);
+		let uv = (rd.xz / (up + 0.18)) * 0.46 + vec2<f32>(7.3, 2.1) + wind_drift;
+		let streak = sky_fbm(uv * vec2<f32>(0.55, 2.45));
+		let wisps = sky_fbm(uv * vec2<f32>(1.4, 3.8) + vec2<f32>(3.1, -1.7));
+		let pattern = streak * 0.68 + wisps * 0.32;
+		let threshold = mix(0.60, 0.44, cloud_cover);
+		let coverage = smoothstep(threshold, threshold + 0.16, pattern) * smoothstep(0.012, 0.10, up);
+		cloud_coverage = coverage;
+		let density = clamp((pattern - threshold) / 0.22, 0.0, 1.0);
+		let rim = pow(sun_dot, 3.5) * (1.0 - density * 0.55) * sun_elev;
+		let day_cloud = atmo.cloud_tint.rgb * (density * 0.14 + 0.88) + atmo.glow_color.rgb * (rim * 0.45);
+		let fire_t = clamp((1.0 - density * 0.65) * 0.75 + pow(azim_raw, 1.8) * 0.45, 0.0, 1.0);
+		let fire_ribbon = mix(atmo.fire_color.rgb, atmo.fire_gold.rgb, fire_t) + atmo.fire_gold.rgb * (rim * 0.85);
+		let lit_cloud = mix(day_cloud, fire_ribbon, fire_strength);
+		let dark_cloud = mix(atmo.sky_mid.rgb * 0.58, vec3<f32>(0.16, 0.20, 0.28), 0.58);
+		let cloud = mix(lit_cloud, dark_cloud, cloud_darkness);
+		col = mix(col, cloud, coverage * mix(0.72, 0.90, cloud_cover));
+
+		if (fire_strength > 0.05) {
+			let fg_uv = (rd.xz / (up + 0.14)) * 0.34 + vec2<f32>(-4.2, 5.8) + wind_drift * 1.35;
+			let fg_noise = sky_fbm(fg_uv * vec2<f32>(0.75, 1.65));
+			let fg_mask = smoothstep(0.57, 0.69, fg_noise) * smoothstep(0.015, 0.08, up) * (1.0 - smoothstep(0.32, 0.62, up));
+			let fg_rim = smoothstep(0.56, 0.62, fg_noise) * (1.0 - smoothstep(0.62, 0.70, fg_noise));
+			let fg_col = mix(atmo.cloud_shadow.rgb, atmo.fire_color.rgb, fg_rim * 0.55);
+			col = mix(col, fg_col, fg_mask * fire_strength * 0.82);
+		}
+	}
+
+	// Radial Tyndall crepuscular sunbeams (丁达尔光束)
+	let tyndall = atmo.cloud_shadow.w;
+	if (tyndall > 0.02 && sun_dot > 0.12) {
+		let sun_right = vec3<f32>(-sun_xz.y, 0.0, sun_xz.x);
+		let sun_up = vec3<f32>(-sun_xz.x * sun_norm.y, sun_len, -sun_xz.y * sun_norm.y);
+		let rel = rd - sun_norm * sun_dot;
+		let rel2 = vec2<f32>(dot(rel, sun_right), dot(rel, sun_up));
+		let ray_unit = rel2 / (length(rel2) + 0.001);
+		let ray_n = sky_noise(ray_unit * 4.8 + vec2<f32>(1.3, 2.7)) * 0.55 + sky_noise(ray_unit * 11.5 + vec2<f32>(5.1, -3.2)) * 0.45;
+		let shafts = pow(clamp(ray_n, 0.0, 1.0), 2.1) * pow(sun_dot, 2.6) * (1.0 - cloud_coverage * 0.42) * smoothstep(0.0, 0.16, up + 0.04);
+		col = col + atmo.sun_color.rgb * (shafts * tyndall * 0.58);
+	}
+
+	let mapped = aces_tonemap(col * atmo.params.z);
 	let srgb = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
 	return vec4<f32>(srgb, 1.0);
 }

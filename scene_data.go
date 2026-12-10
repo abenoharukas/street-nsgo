@@ -10,13 +10,16 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nsgo-dev/game/pkg/gltf"
 	"github.com/nsgo-dev/game/pkg/math3d"
@@ -27,6 +30,7 @@ const (
 	defaultGLBPath          = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
 	defaultStreamScriptPath = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
 	defaultTowerGLBPath     = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
+	defaultHighriseGLBPath  = "/Users/raku/repos/blender-works/works/highrise_house/out/highrise_house.glb"
 	defaultSceneJSONPath    = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
 )
 
@@ -110,10 +114,14 @@ type streetScene struct {
 	Materials      []streetMaterial
 	Meshes         []streetMesh
 	Instances      []streetInstance
-	TowerMatStart  int
-	TowerMeshStart int
-	TowerInstStart int
-	WalkGrid       *walkableGrid
+	TowerMatStart     int
+	TowerMeshStart    int
+	TowerInstStart    int
+	TowerInstEnd      int
+	HighriseInstStart int
+	HighriseInstEnd   int
+	HighriseWorld     math3d.Mat4
+	WalkGrid          *walkableGrid
 }
 
 func loadSceneConfig(path string) (SceneConfig, error) {
@@ -168,39 +176,230 @@ func loadStreetGLB(glbPath, towerGLBPath, jsonPath string) (*streetScene, error)
 }
 
 // loadStreetProcedural invokes the shared Web procedural generator via Node.js
-// and streams the generated street geometry, materials, textures, and instances
-// directly into streetScene without writing or parsing a monolithic GLB.
+// (or reads a fresh cached NSTR v1 stream on disk) while concurrently loading
+// The Stack and Highrise House GLBs, then merges them and builds the walkable grid.
 func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetScene, error) {
 	cfg, err := loadSceneConfig(jsonPath)
 	if err != nil {
 		return nil, fmt.Errorf("load scene json: %w", err)
 	}
 
+	var (
+		wg          sync.WaitGroup
+		towerSc     *streetScene
+		towerErr    error
+		highriseSc  *streetScene
+		highriseErr error
+		houseWorld  math3d.Mat4
+		hasHighrise bool
+	)
+
+	if towerGLBPath != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tPos := math3d.Vec3{X: cfg.Tower.Pos[0], Y: cfg.Tower.Pos[1], Z: cfg.Tower.Pos[2]}
+			tRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, cfg.Tower.Yaw)
+			towerWorld := math3d.TRS(tPos, tRot, math3d.Vec3{X: 1, Y: 1, Z: 1})
+			sc := &streetScene{}
+			if err := appendGLB(sc, towerGLBPath, towerWorld); err != nil {
+				towerErr = fmt.Errorf("tower glb: %w", err)
+				return
+			}
+			towerSc = sc
+		}()
+	}
+
+	if _, err := os.Stat(defaultHighriseGLBPath); err == nil {
+		hasHighrise = true
+		hPos := math3d.Vec3{X: -264.3, Y: 0.14, Z: -1.5}
+		hRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, float32(math.Pi))
+		houseWorld = math3d.TRS(hPos, hRot, math3d.Vec3{X: 1, Y: 1, Z: 1})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sc := &streetScene{}
+			if err := appendGLB(sc, defaultHighriseGLBPath, houseWorld); err != nil {
+				highriseErr = fmt.Errorf("highrise glb: %w", err)
+				return
+			}
+			highriseSc = sc
+		}()
+	}
+
 	out := &streetScene{Config: cfg}
-	cmd := exec.Command("node", scriptPath)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("node stdout pipe: %w", err)
-	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start node generator: %w", err)
-	}
-
-	streamErr := appendStream(out, stdout)
-	waitErr := cmd.Wait()
-	if streamErr != nil {
-		return nil, fmt.Errorf("procedural stream: %w (stderr: %s)", streamErr, strings.TrimSpace(stderrBuf.String()))
-	}
-	if waitErr != nil {
-		return nil, fmt.Errorf("node generator exited: %w (stderr: %s)", waitErr, strings.TrimSpace(stderrBuf.String()))
+	cachePath := streetStreamCachePath()
+	usedCache := false
+	if cachePath != "" && isStreamCacheFresh(cachePath, scriptPath, jsonPath) {
+		if f, err := os.Open(cachePath); err == nil {
+			if err := appendStream(out, f); err == nil {
+				usedCache = true
+			} else {
+				// Reset partial state and fall back to regenerating.
+				*out = streetScene{Config: cfg}
+			}
+			_ = f.Close()
+		}
 	}
 
-	if err := appendTowerAndFinalize(out, towerGLBPath); err != nil {
-		return nil, err
+	if !usedCache {
+		cmd := exec.Command("node", scriptPath)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			wg.Wait()
+			return nil, fmt.Errorf("node stdout pipe: %w", err)
+		}
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+		if err := cmd.Start(); err != nil {
+			wg.Wait()
+			return nil, fmt.Errorf("start node generator: %w", err)
+		}
+
+		var reader io.Reader = stdout
+		var tmpFile *os.File
+		var tmpPath string
+		var bw *bufio.Writer
+		if cachePath != "" {
+			if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
+				if tf, err := os.CreateTemp(filepath.Dir(cachePath), "street_stream_*.tmp"); err == nil {
+					tmpFile = tf
+					tmpPath = tf.Name()
+					bw = bufio.NewWriterSize(tf, 1<<20)
+					reader = io.TeeReader(stdout, bw)
+				}
+			}
+		}
+
+		streamErr := appendStream(out, reader)
+		waitErr := cmd.Wait()
+		if bw != nil {
+			_ = bw.Flush()
+		}
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+			if streamErr == nil && waitErr == nil {
+				_ = os.Rename(tmpPath, cachePath)
+			} else {
+				_ = os.Remove(tmpPath)
+			}
+		}
+		if streamErr != nil {
+			wg.Wait()
+			return nil, fmt.Errorf("procedural stream: %w (stderr: %s)", streamErr, strings.TrimSpace(stderrBuf.String()))
+		}
+		if waitErr != nil {
+			wg.Wait()
+			return nil, fmt.Errorf("node generator exited: %w (stderr: %s)", waitErr, strings.TrimSpace(stderrBuf.String()))
+		}
 	}
+
+	wg.Wait()
+	if towerErr != nil {
+		return nil, towerErr
+	}
+	if highriseErr != nil {
+		return nil, highriseErr
+	}
+
+	out.TowerMatStart = len(out.Materials)
+	out.TowerMeshStart = len(out.Meshes)
+	out.TowerInstStart = len(out.Instances)
+	if towerSc != nil {
+		appendSubScene(out, towerSc)
+	}
+	out.TowerInstEnd = len(out.Instances)
+
+	out.HighriseInstStart = len(out.Instances)
+	if hasHighrise && highriseSc != nil {
+		out.HighriseWorld = houseWorld
+		appendSubScene(out, highriseSc)
+	}
+	out.HighriseInstEnd = len(out.Instances)
+
+	out.WalkGrid = buildWalkableGrid(out)
 	return out, nil
+}
+
+func streetStreamCachePath() string {
+	dir, err := os.UserCacheDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "street-nsgo", "street_stream_v1.nstr")
+}
+
+func isStreamCacheFresh(cachePath, scriptPath, jsonPath string) bool {
+	cst, err := os.Stat(cachePath)
+	if err != nil || cst.Size() < 1024 {
+		return false
+	}
+	cacheTime := cst.ModTime()
+	var newest time.Time
+	checkFile := func(p string) {
+		if st, err := os.Stat(p); err == nil && st.ModTime().After(newest) {
+			newest = st.ModTime()
+		}
+	}
+	checkFile(scriptPath)
+	checkFile(jsonPath)
+	webDir := filepath.Clean(filepath.Join(filepath.Dir(scriptPath), "..", "web"))
+	_ = filepath.WalkDir(webDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext == ".js" || ext == ".mjs" || ext == ".json" {
+			if info, err := d.Info(); err == nil && info.ModTime().After(newest) {
+				newest = info.ModTime()
+			}
+		}
+		return nil
+	})
+	return !newest.IsZero() && cacheTime.After(newest)
+}
+
+func appendSubScene(out, src *streetScene) {
+	imgBase := len(out.Images)
+	matBase := len(out.Materials)
+	meshBase := len(out.Meshes)
+
+	out.Images = append(out.Images, src.Images...)
+	out.ImageIsLinear = append(out.ImageIsLinear, src.ImageIsLinear...)
+
+	for _, m := range src.Materials {
+		if m.BaseTexIdx >= 0 {
+			m.BaseTexIdx += imgBase
+		}
+		if m.EmissiveTexIdx >= 0 {
+			m.EmissiveTexIdx += imgBase
+		}
+		if m.NormalTexIdx >= 0 {
+			m.NormalTexIdx += imgBase
+		}
+		if m.MRTexIdx >= 0 {
+			m.MRTexIdx += imgBase
+		}
+		out.Materials = append(out.Materials, m)
+	}
+
+	for _, sm := range src.Meshes {
+		prims := make([]streetPrimitive, len(sm.Primitives))
+		copy(prims, sm.Primitives)
+		for i := range prims {
+			if prims[i].MaterialID >= 0 {
+				prims[i].MaterialID += matBase
+			}
+		}
+		out.Meshes = append(out.Meshes, streetMesh{Primitives: prims})
+	}
+
+	for _, inst := range src.Instances {
+		if inst.MeshID >= 0 {
+			inst.MeshID += meshBase
+		}
+		out.Instances = append(out.Instances, inst)
+	}
 }
 
 func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
@@ -216,6 +415,20 @@ func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
 			return fmt.Errorf("tower glb: %w", err)
 		}
 	}
+	out.TowerInstEnd = len(out.Instances)
+
+	out.HighriseInstStart = len(out.Instances)
+	if _, err := os.Stat(defaultHighriseGLBPath); err == nil {
+		// Default secondary plot placement matching Web/Cycles (`house@A2` at (-264.3, 0.14, -1.5), yaw = Pi).
+		hPos := math3d.Vec3{X: -264.3, Y: 0.14, Z: -1.5}
+		hRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, float32(math.Pi))
+		houseWorld := math3d.TRS(hPos, hRot, math3d.Vec3{X: 1, Y: 1, Z: 1})
+		out.HighriseWorld = houseWorld
+		if err := appendGLB(out, defaultHighriseGLBPath, houseWorld); err != nil {
+			return fmt.Errorf("highrise glb: %w", err)
+		}
+	}
+	out.HighriseInstEnd = len(out.Instances)
 
 	out.WalkGrid = buildWalkableGrid(out)
 	return nil

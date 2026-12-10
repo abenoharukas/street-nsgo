@@ -283,7 +283,7 @@ func Root(cx *core.Scope) core.Node {
 	rainSig := core.NewSignal(cx, false)
 	flyModeSig := core.NewSignal(cx, false)
 	fpsSig := core.NewSignal(cx, 0.0)
-	statusSig := core.NewSignal(cx, "Generating procedural street + loading The Stack...")
+	statusSig := core.NewSignal(cx, "Generating procedural street + loading The Stack & Highrise...")
 	statsSig := core.NewSignal(cx, "—")
 	errSig := core.NewSignal(cx, "")
 

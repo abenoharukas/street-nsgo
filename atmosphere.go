@@ -91,7 +91,10 @@ func sampleStackCurve(curve []stackCurvePt, hour float64) float64 {
 func isStackGroupedLight(matName string) bool {
 	return strings.HasPrefix(matName, "Stack_Light_") ||
 		strings.HasPrefix(matName, "Stack_Mall_Glow") ||
-		matName == "Stack_Ceiling_Slab"
+		matName == "Stack_Ceiling_Slab" ||
+		strings.HasPrefix(matName, "CeilingLight_Daylight_G") ||
+		strings.HasPrefix(matName, "CeilingLight_Warm_G") ||
+		strings.HasPrefix(matName, "PodiumCeilingLight_")
 }
 
 func parseTrailingGroupDigits(s string) (int, bool) {
@@ -146,6 +149,31 @@ func stackLampIntensity(matName string, hour, sunUpFactor float64) (float64, boo
 	if matName == "Stack_Ceiling_Slab" {
 		// Passive matte ceiling slab; continuous daylight/twilight sky-bounce is evaluated analytically in WGSL.
 		return 0, true
+	}
+	if strings.HasPrefix(matName, "CeilingLight_Daylight_G") {
+		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "CeilingLight_Daylight_G")); ok {
+			rank := float64((g*19+7)%32) / 32.0
+			bright := 0.70 + 0.60*(float64((g*13+3)%32)/31.0)
+			occ := sampleStackCurve(stackApartmentCurve, hour)
+			if occ <= 0.001 {
+				return 0, true
+			}
+			return atmoSmoothstep(rank-0.015, rank+0.015, occ) * 2.5 * bright, true
+		}
+	}
+	if strings.HasPrefix(matName, "CeilingLight_Warm_G") {
+		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "CeilingLight_Warm_G")); ok {
+			rank := float64((g*23+11)%32) / 32.0
+			bright := 0.70 + 0.60*(float64((g*17+5)%32)/31.0)
+			occ := sampleStackCurve(stackApartmentCurve, hour)
+			if occ <= 0.001 {
+				return 0, true
+			}
+			return atmoSmoothstep(rank-0.015, rank+0.015, occ) * 2.7 * bright, true
+		}
+	}
+	if strings.HasPrefix(matName, "PodiumCeilingLight_") {
+		return sampleStackCurve(stackMallCurve, hour) * 2.2, true
 	}
 	return 0, false
 }
@@ -287,7 +315,11 @@ func (s *stackLightSystem) BuildFromScene(sc *streetScene) {
 	if s == nil || sc == nil || sc.TowerInstStart >= len(sc.Instances) {
 		return
 	}
-	towerInsts := sc.Instances[sc.TowerInstStart:]
+	towerEnd := sc.TowerInstEnd
+	if towerEnd <= sc.TowerInstStart || towerEnd > len(sc.Instances) {
+		towerEnd = len(sc.Instances)
+	}
+	towerInsts := sc.Instances[sc.TowerInstStart:towerEnd]
 	if len(towerInsts) == 0 {
 		return
 	}
@@ -2055,4 +2087,424 @@ fn eval_street_glass_glow(world_pos: vec3<f32>, world_normal: vec3<f32>, view_di
 func StreetLightWGSLAt(group, binding uint32) string {
 	return fmt.Sprintf("%s\n@group(%d) @binding(%d) var<uniform> street_lights: StreetLightUniform;\n%s",
 		streetLightStructsWGSL, group, binding, streetLightFunctionsWGSL)
+}
+
+const (
+	houseRoomTexW = 64
+	houseRoomTexH = 128
+
+	// HighriseLightUniformSize = inv_t1 (64) + inv_t2 (64) + podium_glow (16) + slots (16) = 160 bytes.
+	HighriseLightUniformSize = 160
+)
+
+type houseRoomCell struct {
+	col, row int
+	matName  string
+	baseCol  math3d.Vec3
+}
+
+type highriseLightSystem struct {
+	buf          *gpu.Buffer
+	tex          *gpu.Texture
+	texData      []byte
+	raw          [HighriseLightUniformSize]byte
+	invT1        math3d.Mat4
+	invT2        math3d.Mat4
+	interiorSlot float32
+	concreteSlot float32
+	spandrelSlot float32
+	enabled      bool
+	rooms        []houseRoomCell
+}
+
+func NewHighriseLightSystem(cx *core.Scope, dev *gpu.Device) (*highriseLightSystem, error) {
+	if dev == nil {
+		return nil, gpu.Error{Code: gpu.ErrDeviceLost, Message: "highrise_lights: nil device"}
+	}
+	buf, err := dev.CreateBuffer(cx, gpu.BufferDesc{
+		Label:    "street.highrise_lights.uniform",
+		Size:     HighriseLightUniformSize,
+		Usage:    gpu.UsageUniform,
+		Retained: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	tex, err := dev.CreateTexture(cx, gpu.TextureDesc{
+		Label:    "street.highrise_lights.rooms",
+		Width:    houseRoomTexW,
+		Height:   houseRoomTexH,
+		Format:   gpu.FormatRGBA8Unorm,
+		Usage:    gpu.TextureSampled | gpu.TextureCopyDst,
+		Retained: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sys := &highriseLightSystem{
+		buf:     buf,
+		tex:     tex,
+		texData: make([]byte, houseRoomTexW*houseRoomTexH*4),
+	}
+	dev.WriteTexture(tex, gpu.TextureCopy{Texture: tex}, sys.texData, gpu.DataLayout{
+		BytesPerRow:  houseRoomTexW * 4,
+		RowsPerImage: houseRoomTexH,
+	})
+	dev.WriteBuffer(buf, 0, sys.raw[:])
+	return sys, nil
+}
+
+func (s *highriseLightSystem) Buffer() *gpu.Buffer  { return s.buf }
+func (s *highriseLightSystem) Texture() *gpu.Texture { return s.tex }
+
+func housePointToRoomCell(x, y, z float32, windowsLong int, openHalfW, halfW, endCorrX float32, maxGlazedFloor, rowOffset int) (int, int, bool) {
+	ax := float32(math.Abs(float64(x)))
+	az := float32(math.Abs(float64(z)))
+	if ax >= halfW || az >= 20.0 {
+		return 0, 0, false
+	}
+	f := int(math.Floor(float64((y - 34.0) / 4.0)))
+	if f < 2 || f > maxGlazedFloor || f == 19 || f == 20 || f == 38 || f == 39 {
+		return 0, 0, false
+	}
+	var col int
+	if ax >= endCorrX && az < 14.0 {
+		iz := int(math.Floor(float64((z + 14.0) / 4.0)))
+		if iz < 0 {
+			iz = 0
+		} else if iz > 6 {
+			iz = 6
+		}
+		if x > 0 {
+			col = 40 + iz
+		} else {
+			col = 47 + iz
+		}
+	} else if az >= 10.0 {
+		ix := int(math.Floor(float64((x + openHalfW) / 4.0)))
+		if ix < 0 {
+			ix = 0
+		} else if ix >= windowsLong {
+			ix = windowsLong - 1
+		}
+		if z < 0 {
+			col = ix
+		} else {
+			col = 20 + ix
+		}
+	} else {
+		return 0, 0, false
+	}
+	return col, rowOffset + f, true
+}
+
+func (s *highriseLightSystem) BuildFromScene(sc *streetScene) {
+	if s == nil || sc == nil || sc.HighriseInstStart >= sc.HighriseInstEnd || sc.HighriseInstEnd > len(sc.Instances) {
+		return
+	}
+	invT1, ok1 := sc.HighriseWorld.Inverse()
+	if !ok1 {
+		return
+	}
+	const (
+		spineX            = 76.0/2.0 + 42.0/2.0
+		secondRadius      = 84.0/2.0 + 42.0/2.0
+		secondOutwardRad  = 30.0 * math.Pi / 180.0
+		secondRotYRad     = 210.0 * math.Pi / 180.0
+	)
+	secondCenterX := float32(spineX + secondRadius*math.Cos(secondOutwardRad))
+	secondCenterZ := float32(-(secondRadius * math.Sin(secondOutwardRad)))
+	tower2Local := math3d.TRS(
+		math3d.Vec3{X: secondCenterX, Y: 0, Z: secondCenterZ},
+		math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, float32(secondRotYRad)),
+		math3d.Vec3{X: 1, Y: 1, Z: 1},
+	)
+	invTower2Local, ok2 := tower2Local.Inverse()
+	if !ok2 {
+		return
+	}
+	s.invT1 = invT1
+	s.invT2 = invTower2Local.Mul(invT1)
+
+	type cellKey struct {
+		matID int
+		col   int
+		row   int
+	}
+	seen := make(map[cellKey]struct{}, 512)
+	s.rooms = s.rooms[:0]
+	s.interiorSlot = -1
+	s.concreteSlot = -1
+	s.spandrelSlot = -1
+
+	for _, inst := range sc.Instances[sc.HighriseInstStart:sc.HighriseInstEnd] {
+		if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+			continue
+		}
+		toT1 := s.invT1.Mul(inst.World)
+		toT2 := s.invT2.Mul(inst.World)
+		sm := sc.Meshes[inst.MeshID]
+		for _, p := range sm.Primitives {
+			if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
+				continue
+			}
+			mat := sc.Materials[p.MaterialID]
+			slot := float32(min(p.MaterialID+1, 1023))
+			switch mat.Name {
+			case "House_Interior_Wall":
+				s.interiorSlot = slot
+			case "Concrete":
+				s.concreteSlot = slot
+			case "Spandrel":
+				s.spandrelSlot = slot
+			}
+			if !strings.HasPrefix(mat.Name, "CeilingLight_Daylight_G") && !strings.HasPrefix(mat.Name, "CeilingLight_Warm_G") {
+				continue
+			}
+			baseCol := mat.PBR.Emissive
+			if baseCol.LenSq() < 1e-5 {
+				baseCol = mat.PBR.BaseColor
+			}
+			pos := p.Mesh.Positions
+			for _, v := range pos {
+				v1 := toT1.TransformPoint(v)
+				col, row, ok := housePointToRoomCell(v1.X, v1.Y, v1.Z, 18, 36.0, 38.0, 32.0, 37, 0)
+				if !ok {
+					v2 := toT2.TransformPoint(v)
+					col, row, ok = housePointToRoomCell(v2.X, v2.Y, v2.Z, 20, 40.0, 42.0, 36.0, 56, 64)
+				}
+				if !ok {
+					continue
+				}
+				k := cellKey{matID: p.MaterialID, col: col, row: row}
+				if _, exists := seen[k]; !exists {
+					seen[k] = struct{}{}
+					s.rooms = append(s.rooms, houseRoomCell{
+						col:     col,
+						row:     row,
+						matName: mat.Name,
+						baseCol: baseCol,
+					})
+				}
+			}
+		}
+	}
+	s.enabled = len(s.rooms) > 0 && (s.interiorSlot >= 0 || s.concreteSlot >= 0)
+}
+
+func (s *highriseLightSystem) Update(dev *gpu.Device, hour float64, atmo AtmosphereState) {
+	if s == nil || dev == nil {
+		return
+	}
+	clear(s.texData)
+	sunUpFactor := max(0.0, min(1.0, float64(atmo.SunDir.Y)*3.0+0.15))
+	warmWhite := math3d.Vec3{X: 1.0, Y: 0.945, Z: 0.863}
+
+	if s.enabled {
+		for _, rc := range s.rooms {
+			inten, ok := stackLampIntensity(rc.matName, hour, sunUpFactor)
+			if !ok || inten <= 0.04 {
+				continue
+			}
+			scale := float32(min(1.35, inten/1.85))
+			col := rc.baseCol.Norm()
+			// Normalize base emissive hue and blend slightly toward warm white like Web's lerp(0xfff1dc, 0.28).
+			maxC := max(rc.baseCol.X, max(rc.baseCol.Y, rc.baseCol.Z))
+			if maxC > 1e-4 {
+				col = rc.baseCol.Scale(1.0 / maxC)
+			} else {
+				col = warmWhite
+			}
+			col = col.Scale(0.72).Add(warmWhite.Scale(0.28)).Scale(scale)
+			pIdx := (rc.row*houseRoomTexW + rc.col) * 4
+			r := byte(min(255, int(math.Round(float64(col.X)*255.0))))
+			g := byte(min(255, int(math.Round(float64(col.Y)*255.0))))
+			b := byte(min(255, int(math.Round(float64(col.Z)*255.0))))
+			if r > s.texData[pIdx] {
+				s.texData[pIdx] = r
+			}
+			if g > s.texData[pIdx+1] {
+				s.texData[pIdx+1] = g
+			}
+			if b > s.texData[pIdx+2] {
+				s.texData[pIdx+2] = b
+			}
+			s.texData[pIdx+3] = 255
+		}
+	}
+	dev.WriteTexture(s.tex, gpu.TextureCopy{Texture: s.tex}, s.texData, gpu.DataLayout{
+		BytesPerRow:  houseRoomTexW * 4,
+		RowsPerImage: houseRoomTexH,
+	})
+
+	putF32 := func(off int, v float32) {
+		binary.LittleEndian.PutUint32(s.raw[off:off+4], math.Float32bits(v))
+	}
+	for i := range 16 {
+		putF32(i*4, s.invT1[i])
+		putF32(64+i*4, s.invT2[i])
+	}
+	podiumInten, _ := stackLampIntensity("PodiumCeilingLight_Warm_Web", hour, sunUpFactor)
+	var pgR, pgG, pgB float32
+	if s.enabled && podiumInten > 0.04 {
+		ps := float32(min(1.15, (podiumInten/2.2)*0.98))
+		pgR, pgG, pgB = 1.0*ps, 0.93*ps, 0.82*ps
+	}
+	putF32(128, pgR)
+	putF32(132, pgG)
+	putF32(136, pgB)
+	if s.enabled {
+		putF32(140, 1.0)
+	} else {
+		putF32(140, 0.0)
+	}
+	putF32(144, s.interiorSlot)
+	putF32(148, s.concreteSlot)
+	putF32(152, s.spandrelSlot)
+	putF32(156, 0.0)
+	dev.WriteBuffer(s.buf, 0, s.raw[:])
+}
+
+const highriseLightFunctionsWGSL = `
+struct HighriseLightUniform {
+	inv_t1: mat4x4<f32>,
+	inv_t2: mat4x4<f32>,
+	podium_glow: vec4<f32>,
+	slots: vec4<f32>,
+}
+
+fn house_sample_tower(
+	lp: vec3<f32>,
+	fn_local: vec3<f32>,
+	windows_long: f32,
+	open_half_w: f32,
+	half_w: f32,
+	end_corr_x: f32,
+	max_glazed_floor: f32,
+	row_offset: f32,
+) -> vec3<f32> {
+	let ax = abs(lp.x);
+	let az = abs(lp.z);
+	let fy = (lp.y - 34.0) / 4.0;
+	let f = floor(fy);
+	let in_footprint = ax < half_w && az < 20.0;
+	let in_floors = f >= 2.0 && f <= max_glazed_floor;
+	let is_ew = ax >= end_corr_x && az < 14.0;
+	let is_ns = !is_ew && az >= 10.0;
+	let in_room = in_footprint && in_floors && (is_ew || is_ns);
+
+	let ux_raw = (lp.x + open_half_w) / 4.0;
+	let uz_raw = (lp.z + 14.0) / 4.0;
+	let ix = clamp(floor(ux_raw), 0.0, windows_long - 1.0);
+	let iz = clamp(floor(uz_raw), 0.0, 6.0);
+	let ns_col = select(ix + 20.0, ix, lp.z < 0.0);
+	let ew_col = select(iz + 47.0, iz + 40.0, lp.x > 0.0);
+	let col = i32(clamp(select(ns_col, ew_col, is_ew), 0.0, 63.0));
+	let row = i32(clamp(f + row_offset, 0.0, 127.0));
+	let sampled = textureLoad(house_room_tex, vec2<i32>(col, row), 0).rgb;
+
+	// 3D per-room shading from the ceiling fixture so rooms show real depth,
+	// wall/floor/ceiling contrast, and corner AO instead of flat stickers.
+	let y_frac = clamp(fract(fy), 0.0, 1.0);
+	let u_frac = clamp(select(fract(ux_raw), fract(uz_raw), is_ew), 0.0, 1.0);
+	let d_ns = clamp((20.0 - az) / 10.0, 0.0, 1.0);
+	let d_ew = clamp((half_w - ax) / max(half_w - end_corr_x, 1.0), 0.0, 1.0);
+	let d_frac = select(d_ns, d_ew, is_ew);
+
+	// Vector from surface point to ceiling lamp center in normalized room space (4m x 4m x ~8m).
+	let to_lamp_room = vec3<f32>((0.5 - u_frac) * 4.0, (0.92 - y_frac) * 4.0, (0.42 - d_frac) * 7.0);
+	let lamp_dist2 = dot(to_lamp_room, to_lamp_room);
+	let lamp_dir_room = to_lamp_room * inverseSqrt(max(lamp_dist2, 0.05));
+
+	// Map room-local normal (u, y, d) to match (u, y, d) axes of to_lamp_room.
+	let fn_u = select(fn_local.x, fn_local.z, is_ew);
+	let fn_d = select(
+		select(-fn_local.z, fn_local.z, lp.z < 0.0),
+		select(-fn_local.x, fn_local.x, lp.x > 0.0),
+		is_ew,
+	);
+	let n_room = normalize(vec3<f32>(fn_u, fn_local.y, fn_d) + vec3<f32>(0.0, 0.0001, 0.0));
+	let ndotl = max(dot(n_room, lamp_dir_room), 0.0);
+
+	// Distance falloff + corner AO (darkens room corners & floor/ceiling creases).
+	let atten = 1.0 / (1.0 + lamp_dist2 * 0.085);
+	let u_edge = min(u_frac, 1.0 - u_frac) * 2.0;
+	let y_edge = min(y_frac, 1.0 - y_frac) * 2.0;
+	let d_edge = min(d_frac, 1.0 - d_frac) * 2.0;
+	let corner_ao = (0.62 + 0.38 * smoothstep(0.0, 0.35, u_edge)) *
+		(0.68 + 0.32 * smoothstep(0.0, 0.30, y_edge)) *
+		(0.75 + 0.25 * smoothstep(0.0, 0.25, d_edge));
+
+	// Ceiling soffit bounce vs direct wall/floor illumination.
+	let is_ceiling = fn_local.y < -0.5;
+	let ceiling_bounce = 0.28 + 0.38 * atten;
+	let direct_room = (0.14 + 0.92 * ndotl) * (0.45 + 0.95 * atten);
+	let shade = select(direct_room, ceiling_bounce, is_ceiling) * corner_ao;
+
+	return select(vec3<f32>(0.0), sampled * shade, in_room);
+}
+
+fn eval_highrise_lights(
+	world_pos: vec3<f32>,
+	world_n: vec3<f32>,
+	view_dir: vec3<f32>,
+	base_color: vec3<f32>,
+	mat_id: f32,
+) -> vec3<f32> {
+	if (house_lights.podium_glow.w < 0.5) {
+		return vec3<f32>(0.0);
+	}
+	let is_interior = abs(mat_id - house_lights.slots.x) < 0.25 && house_lights.slots.x >= 0.0;
+	let is_concrete = abs(mat_id - house_lights.slots.y) < 0.25 && house_lights.slots.y >= 0.0;
+	let is_spandrel = abs(mat_id - house_lights.slots.z) < 0.25 && house_lights.slots.z >= 0.0;
+	if (!is_interior && !is_concrete && !is_spandrel) {
+		return vec3<f32>(0.0);
+	}
+
+	let n_w = normalize(world_n);
+	let facing_sign = select(-1.0, 1.0, dot(n_w, view_dir) >= 0.0);
+	let facing_n = n_w * facing_sign;
+	let sample_world = world_pos + facing_n * 0.25;
+
+	let lp1 = (house_lights.inv_t1 * vec4<f32>(sample_world, 1.0)).xyz;
+	let lp2 = (house_lights.inv_t2 * vec4<f32>(sample_world, 1.0)).xyz;
+	let fn1 = normalize((house_lights.inv_t1 * vec4<f32>(facing_n, 0.0)).xyz);
+	let fn2 = normalize((house_lights.inv_t2 * vec4<f32>(facing_n, 0.0)).xyz);
+
+	let tower_light = house_sample_tower(lp1, fn1, 18.0, 36.0, 38.0, 32.0, 37.0, 0.0) +
+		house_sample_tower(lp2, fn2, 20.0, 40.0, 42.0, 36.0, 56.0, 64.0);
+
+	if (is_interior) {
+		return base_color * tower_light * 0.95;
+	}
+
+	let is_horiz_surf = abs(facing_n.y) > 0.5;
+	let is_soffit = facing_n.y < -0.2;
+	let in_pilotis = lp1.y >= 0.1 && lp1.y < 7.9;
+	let pilotis_grad = mix(0.32, 0.95, smoothstep(0.5, 7.6, lp1.y));
+	let in_mall = lp1.y >= 7.9 && lp1.y <= 25.85;
+	let mall_floor_frac = fract(max(lp1.y - 8.0, 0.0) / 6.0);
+	let mall_surf_mult = select(0.18, 1.0, is_horiz_surf);
+	let mall_grad = mix(0.70, 1.25, mall_floor_frac) * mall_surf_mult;
+	let in_t1_base = abs(lp1.x) < 38.5 && abs(lp1.z) < 20.5;
+	let in_t2_base = abs(lp2.x) < 42.5 && abs(lp2.z) < 20.5;
+	let in_arcade = lp1.y >= 26.5 && lp1.y <= 37.9 && (in_t1_base || in_t2_base);
+	let arcade_grad = mix(0.28, 0.85, smoothstep(26.5, 36.5, lp1.y));
+
+	if (is_spandrel) {
+		if (in_arcade && is_soffit) {
+			return base_color * house_lights.podium_glow.rgb * (arcade_grad * 0.85);
+		}
+		return vec3<f32>(0.0);
+	}
+
+	let podium_factor = select(select(select(0.0, arcade_grad, in_arcade), pilotis_grad, in_pilotis), mall_grad, in_mall);
+	let podium_light = house_lights.podium_glow.rgb * podium_factor;
+	return base_color * (tower_light * 1.65 + podium_light);
+}
+`
+
+func HighriseLightWGSLAt(group, texBinding, bufBinding uint32) string {
+	return fmt.Sprintf("@group(%d) @binding(%d) var house_room_tex: texture_2d<f32>;\n@group(%d) @binding(%d) var<uniform> house_lights: HighriseLightUniform;\n%s",
+		group, texBinding, group, bufBinding, highriseLightFunctionsWGSL)
 }
