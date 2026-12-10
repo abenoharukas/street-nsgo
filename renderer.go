@@ -25,7 +25,7 @@ var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(3) @binding(9) var normal_tex: texture_2d<f32>;
 @group(3) @binding(10) var mr_tex: texture_2d<f32>;
-` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + HighriseLightWGSLAt(baseColorGroup, 11, 12) + `
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + VoxelOccWGSLAt(baseColorGroup, 13) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + HighriseLightWGSLAt(baseColorGroup, 11, 12) + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -54,7 +54,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
 `
 
 var streetLitHelperWGSL = `
-fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
+fn shade_street_surface(in: VertexOut, texel: vec4<f32>, front_facing: bool) -> vec4<f32> {
 	let pbr_draw = static_palette_entry(in.mat_id);
 	let em_texel = textureSample(emissive_tex, base_samp, in.uv);
 	let norm_sample = textureSample(normal_tex, base_samp, in.uv).rgb;
@@ -66,13 +66,21 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 
 	let base_color = pbr_draw.base_color.rgb * texel.rgb;
 	let mat_metal = clamp(pbr_draw.pbr_params.x * mr_sample.b, 0.0, 1.0);
-	let mat_rough = clamp(pbr_draw.pbr_params.y * mr_sample.g, 0.04, 1.0);
+	let raw_rough = clamp(pbr_draw.pbr_params.y * mr_sample.g, 0.04, 1.0);
 
 	let to_eye = camera.eye.xyz - in.world_pos * camera.eye.w;
 	let dist = length(to_eye);
 	let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / dist, dist > 0.0001);
 
-	let geom_n = normalize(in.world_normal);
+	let raw_n = normalize(in.world_normal);
+	let geom_n = select(-raw_n, raw_n, front_facing);
+	// Geometric Specular AA: widen roughness on sub-pixel / thin diagonal geometry (e.g. diamond lattice)
+	// using screen-space normal derivatives to eliminate sparkling/shimmering when moving the camera.
+	let dndx = dpdx(geom_n);
+	let dndy = dpdy(geom_n);
+	let n_var = max(dot(dndx, dndx), dot(dndy, dndy));
+	let mat_rough = sqrt(clamp(raw_rough * raw_rough + min(n_var * 0.5, 0.25), 0.0016, 1.0));
+
 	var mapped_n = geom_n;
 	if (dist < 52.0) {
 		mapped_n = eval_cotangent_normal(geom_n, dp1, dp2, duv1, duv2, norm_sample, 0.48);
@@ -88,9 +96,9 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 	let v_depth = csm_view_depth(in.world_pos);
 	var shadow_vis = 1.0;
 	if (v_depth > 0.0 && v_depth < csm.light_dir.w && night_t < 0.88) {
-		shadow_vis = sample_csm_shadow(in.world_pos, in.world_normal);
+		shadow_vis = sample_csm_shadow(in.world_pos, geom_n);
 	}
-	let stack_occ = eval_stack_interior_occlusion(in.world_pos, in.world_normal);
+	let stack_occ = eval_stack_interior_occlusion(in.world_pos, geom_n);
 	let eff_shadow = mix(shadow_vis, 1.0, night_t * 0.85);
 	let ibl_rough = mix(eff_rough, max(eff_rough, 0.28), dw.damp * 0.65);
 
@@ -146,7 +154,7 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 
 	let house_lit = eval_highrise_lights(
 		in.world_pos,
-		mapped_n,
+		in.world_normal,
 		view_dir,
 		eff_base,
 		in.mat_id,
@@ -171,21 +179,21 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>) -> vec4<f32> {
 // run at full speed across all 99% solid opaque meshes.
 var streetShaderWGSL = streetShaderCommonWGSL + streetLitHelperWGSL + `
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
-	return shade_street_surface(in, texel);
+	return shade_street_surface(in, texel, front_facing);
 }
 `
 
 // streetMaskShaderWGSL handles AlphaMode == "MASK" cutout materials separately so discard never penalizes opaque geometry.
 var streetMaskShaderWGSL = streetShaderCommonWGSL + streetLitHelperWGSL + `
 @fragment
-fn fs_mask(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_mask(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
 	if (texel.a < 0.45) {
 		discard;
 	}
-	return shade_street_surface(in, texel);
+	return shade_street_surface(in, texel, front_facing);
 }
 `
 
@@ -373,9 +381,9 @@ fn fs_lantern(in: VertexOut) -> @location(0) vec4<f32> {
 // post stack blooms these lamps and nothing else.
 var streetLampShaderWGSL = streetShaderCommonWGSL + streetLitHelperWGSL + `
 @fragment
-fn fs_lamp(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_lamp(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
-	let lit = shade_street_surface(in, texel);
+	let lit = shade_street_surface(in, texel, front_facing);
 	let night_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
 	let to_cam = camera.eye.xyz - in.world_pos * camera.eye.w;
 	let dist = length(to_cam);
@@ -439,7 +447,7 @@ var streetWetSSRShaderWGSL = render3d.CameraWGSL + render3d.StaticPaletteWGSLAt(
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(3) @binding(9) var normal_tex: texture_2d<f32>;
 @group(3) @binding(10) var mr_tex: texture_2d<f32>;
-` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + `
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + VoxelOccWGSLAt(baseColorGroup, 13) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + `
 struct WetVertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -875,6 +883,7 @@ type Renderer struct {
 	stackSys            *stackLightSystem
 	streetSys           *streetLightSystem
 	highriseSys         *highriseLightSystem
+	voxelSys            *voxelOccSystem
 	stackLights         []stackLightEntry
 	stackLightsReady    bool
 	lastStackLightHour  float64
@@ -995,7 +1004,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	r.csmCfg.MaxShadowDistance = 320
 	r.csmCfg.CascadeBlendRange = 0.14
 	r.csmCfg.DepthBias = 0.0022
-	r.csmCfg.NormalBias = 0.10
+	r.csmCfg.NormalBias = 0.12
 	r.csmCfg.CasterPadding = 120
 	r.csmCfg.MaxCasters = 64
 	r.csmCfg.Retained = true
@@ -1029,6 +1038,10 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("highrise light system: %w", err)
 	}
+	r.voxelSys, err = NewVoxelOccSystem(cx, dev)
+	if err != nil {
+		return fmt.Errorf("voxel occ system: %w", err)
+	}
 
 	r.texLayout, err = dev.CreateBindGroupLayoutDesc(cx, gpu.BindGroupLayoutDesc{
 		Label: "street.tex_env_csm",
@@ -1046,6 +1059,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 10, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
 			{Binding: 11, Visibility: gpu.StageFragment, Type: gpu.BindingTexture},
 			{Binding: 12, Visibility: gpu.StageFragment, Type: gpu.BindingUniform},
+			{Binding: 13, Visibility: gpu.StageFragment, Type: gpu.BindingStorageRead},
 		},
 		Retained: true,
 	})
@@ -1106,6 +1120,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			{Binding: 10, Texture: r.whiteLinearTex.Texture()},
 			{Binding: 11, Texture: r.highriseSys.Texture()},
 			{Binding: 12, Buffer: r.highriseSys.Buffer(), Size: HighriseLightUniformSize},
+			{Binding: 13, Buffer: r.voxelSys.Buffer(), Size: VoxelOccBufferSize},
 		},
 	})
 	if err != nil {
@@ -1640,6 +1655,9 @@ func (r *Renderer) StepUpload(budget int) (progress float64, done bool) {
 	if r.highriseSys != nil {
 		r.highriseSys.BuildFromScene(r.scene)
 	}
+	if r.voxelSys != nil {
+		r.voxelSys.BuildFromScene(r.dev, r.scene)
+	}
 	if r.streetSys != nil {
 		r.streetSys.BuildFromScene(r.scene)
 	}
@@ -1725,6 +1743,7 @@ func (r *Renderer) ensurePairBG(key texPairKey) *gpu.BindGroup {
 			{Binding: 10, Texture: mrT},
 			{Binding: 11, Texture: r.highriseSys.Texture()},
 			{Binding: 12, Buffer: r.highriseSys.Buffer(), Size: HighriseLightUniformSize},
+			{Binding: 13, Buffer: r.voxelSys.Buffer(), Size: VoxelOccBufferSize},
 		},
 	})
 	if err != nil {

@@ -332,6 +332,12 @@ func Root(cx *core.Scope) core.Node {
 		cam.setLookAt(math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0}, math3d.Vec3{X: -2.2, Y: 23.2, Z: 352.0}, 52, false, sc)
 		flyModeSig.Set(cam.isFlying())
 	}
+	setHighrise := func() {
+		sc := loadedScene.Load()
+		// Close-up vantage at Highrise House twin towers & podium arcade.
+		cam.setLookAt(math3d.Vec3{X: -184.0, Y: 65.0, Z: 168.6}, math3d.Vec3{X: -255.0, Y: 58.0, Z: -1.5}, 52, true, sc)
+		flyModeSig.Set(cam.isFlying())
+	}
 	applyTimePreset := func(hour float64) {
 		hourSig.Set(hour)
 		exposureSig.Set(SampleAtmosphere(hour).Exposure)
@@ -340,6 +346,7 @@ func Root(cx *core.Scope) core.Node {
 	cx.OnKey("1", setWalk)
 	cx.OnKey("2", setHilltop)
 	cx.OnKey("0", setOverview)
+	cx.OnKey("8", setHighrise)
 	cx.OnKey("3", func() { applyTimePreset(6.15) })
 	cx.OnKey("4", func() { applyTimePreset(12.0) })
 	cx.OnKey("5", func() { applyTimePreset(17.5) })
@@ -494,6 +501,7 @@ func Root(cx *core.Scope) core.Node {
 							ui.Button{Text: "Shotengai", Variant: ui.ButtonPrimary, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setWalk},
 							ui.Button{Text: "Hilltop", Variant: ui.ButtonOutline, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setHilltop},
 							ui.Button{Text: "Aerial", Variant: ui.ButtonOutline, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setOverview},
+							ui.Button{Text: "Highrise", Variant: ui.ButtonOutline, Size: ui.SizeSmall, Flex: 1, Style: squareBtn, OnPress: setHighrise},
 						},
 					},
 					core.View{
@@ -688,12 +696,12 @@ func Root(cx *core.Scope) core.Node {
 			frameTick++
 			if frameTick%15 == 0 {
 				fpsSig.Set(smoothFPS)
-				statsSig.Set(fmt.Sprintf("%dx%d · Main %.1fM (%.1fms) · Occ -%.1fM (%d, %.1fms) · CSM %.1fM (%.1fms) · Post %.1fms",
+				statsSig.Set(fmt.Sprintf("Pos (%.1f, %.1f, %.1f) · %dx%d · Main %.1fM (%.1fms) · Occ -%.1fM (%d, %.1fms) · CSM %.1fM (%.1fms)",
+					c.Pos.X, c.Pos.Y, c.Pos.Z,
 					renderer.lastFrameW, renderer.lastFrameH,
 					float64(renderer.lastMainTris)/1e6, renderer.lastMainMs,
 					float64(renderer.lastOccCulledTris)/1e6, renderer.lastOccCulled, renderer.lastOccMs,
-					float64(renderer.lastShadowTris)/1e6, renderer.lastCsmMs,
-					renderer.lastPostMs))
+					float64(renderer.lastShadowTris)/1e6, renderer.lastCsmMs))
 			}
 		},
 		OnError: func(err gpu.Error) {

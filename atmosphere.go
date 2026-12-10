@@ -4,9 +4,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
 
 	"github.com/nsgo-dev/game/pkg/math3d"
 	"github.com/nsgo-dev/nsgo/core"
@@ -1181,6 +1186,7 @@ fn eval_stack_lights(
 				let decay_k = select(0.10, 0.012, is_void);
 				let phys_atten = 1.0 / (1.0 + decay_k * d3_sq);
 				let atten = slab_mask * horiz_win * phys_atten;
+				let vis = eval_voxel_visibility(world_pos, Lgt.pos_rad.xyz, length(Lgt.pos_rad.xyz - world_pos));
 
 				let wrap_w = select(select(0.38, 0.54, kind >= 2.5), 0.65, is_void);
 				let ndotl_wrap = clamp((dot(n, l_dir) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0);
@@ -1207,7 +1213,7 @@ fn eval_stack_lights(
 				let d_ggx = a2 / max(3.14159265 * denom * denom, 0.025);
 				let spec_term = f_schlick * (d_ggx * 0.18 * ndotsl);
 
-				acc = acc + Lgt.color_kind.rgb * ((direct_diff + cavity_bounce + spec_term) * atten);
+				acc = acc + Lgt.color_kind.rgb * ((direct_diff + cavity_bounce + spec_term) * (atten * vis));
 			}
 		}
 		k = k + 1u;
@@ -2001,6 +2007,7 @@ fn eval_street_lights(
 
 				let atten_diff = win * phys * dir_mask;
 				if (atten_diff > 0.0004 && (ndotl_w > 0.001 || is_shop)) {
+					let vis = eval_voxel_visibility(world_pos, Lgt.pos_rad.xyz, d);
 					let h_vec = normalize(view_dir + l_dir);
 					let ndoth = max(dot(n, h_vec), 0.0);
 					let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
@@ -2008,7 +2015,7 @@ fn eval_street_lights(
 					let spec = f_schlick * (d_ggx * 0.16 * max(ndotl, 0.0));
 					let diff = kd_color * (ndotl_w * 0.52);
 					let shop_bounce = select(vec3<f32>(0.0, 0.0, 0.0), (kd_color * 0.28 + vec3<f32>(0.020, 0.015, 0.011)) * win, is_shop);
-					acc = acc + Lgt.color_kind.rgb * ((diff + shop_bounce + spec) * atten_diff);
+					acc = acc + Lgt.color_kind.rgb * ((diff + shop_bounce + spec) * (atten_diff * vis));
 				}
 			}
 		}
@@ -2315,7 +2322,7 @@ func (s *highriseLightSystem) Update(dev *gpu.Device, hour float64, atmo Atmosph
 			} else {
 				col = warmWhite
 			}
-			col = col.Scale(0.72).Add(warmWhite.Scale(0.28)).Scale(scale)
+			col = col.Scale(0.88).Add(warmWhite.Scale(0.12)).Scale(scale)
 			pIdx := (rc.row*houseRoomTexW + rc.col) * 4
 			r := byte(min(255, int(math.Round(float64(col.X)*255.0))))
 			g := byte(min(255, int(math.Round(float64(col.Y)*255.0))))
@@ -2347,8 +2354,8 @@ func (s *highriseLightSystem) Update(dev *gpu.Device, hour float64, atmo Atmosph
 	podiumInten, _ := stackLampIntensity("PodiumCeilingLight_Warm_Web", hour, sunUpFactor)
 	var pgR, pgG, pgB float32
 	if s.enabled && podiumInten > 0.04 {
-		ps := float32(min(1.15, (podiumInten/2.2)*0.98))
-		pgR, pgG, pgB = 1.0*ps, 0.93*ps, 0.82*ps
+		ps := float32(min(1.05, (podiumInten/2.2)*0.88))
+		pgR, pgG, pgB = 1.0*ps, 0.91*ps, 0.76*ps
 	}
 	putF32(128, pgR)
 	putF32(132, pgG)
@@ -2466,6 +2473,8 @@ fn eval_highrise_lights(
 	let facing_n = n_w * facing_sign;
 	let sample_world = world_pos + facing_n * 0.25;
 
+	let lp_raw1 = (house_lights.inv_t1 * vec4<f32>(world_pos, 1.0)).xyz;
+	let lp_raw2 = (house_lights.inv_t2 * vec4<f32>(world_pos, 1.0)).xyz;
 	let lp1 = (house_lights.inv_t1 * vec4<f32>(sample_world, 1.0)).xyz;
 	let lp2 = (house_lights.inv_t2 * vec4<f32>(sample_world, 1.0)).xyz;
 	let fn1 = normalize((house_lights.inv_t1 * vec4<f32>(facing_n, 0.0)).xyz);
@@ -2475,21 +2484,22 @@ fn eval_highrise_lights(
 		house_sample_tower(lp2, fn2, 20.0, 40.0, 42.0, 36.0, 56.0, 64.0);
 
 	if (is_interior) {
-		return base_color * tower_light * 0.95;
+		return base_color * tower_light * 1.15;
 	}
 
 	let is_horiz_surf = abs(facing_n.y) > 0.5;
 	let is_soffit = facing_n.y < -0.2;
-	let in_pilotis = lp1.y >= 0.1 && lp1.y < 7.9;
-	let pilotis_grad = mix(0.32, 0.95, smoothstep(0.5, 7.6, lp1.y));
-	let in_mall = lp1.y >= 7.9 && lp1.y <= 25.85;
-	let mall_floor_frac = fract(max(lp1.y - 8.0, 0.0) / 6.0);
-	let mall_surf_mult = select(0.18, 1.0, is_horiz_surf);
-	let mall_grad = mix(0.70, 1.25, mall_floor_frac) * mall_surf_mult;
-	let in_t1_base = abs(lp1.x) < 38.5 && abs(lp1.z) < 20.5;
-	let in_t2_base = abs(lp2.x) < 42.5 && abs(lp2.z) < 20.5;
-	let in_arcade = lp1.y >= 26.5 && lp1.y <= 37.9 && (in_t1_base || in_t2_base);
-	let arcade_grad = mix(0.28, 0.85, smoothstep(26.5, 36.5, lp1.y));
+	let in_pilotis = lp_raw1.y >= 0.1 && lp_raw1.y < 7.8;
+	let pilotis_grad = mix(0.28, 0.82, smoothstep(0.5, 7.6, lp_raw1.y));
+	let in_mall = lp_raw1.y >= 7.8 && lp_raw1.y <= 25.55;
+	let mall_floor_frac = fract(max(lp_raw1.y - 8.0, 0.0) / 6.0);
+	let mall_surf_mult = select(0.16, 1.0, is_horiz_surf);
+	let mall_top_fade = 1.0 - smoothstep(24.9, 25.55, lp_raw1.y);
+	let mall_grad = mix(0.48, 0.92, mall_floor_frac) * mall_surf_mult * mall_top_fade;
+	let in_t1_base = abs(lp_raw1.x) < 38.2 && abs(lp_raw1.z) < 20.2;
+	let in_t2_base = abs(lp_raw2.x) < 42.2 && abs(lp_raw2.z) < 20.2;
+	let in_arcade = lp_raw1.y >= 26.4 && lp_raw1.y <= 37.9 && (in_t1_base || in_t2_base);
+	let arcade_grad = mix(0.32, 0.92, smoothstep(26.5, 36.5, lp_raw1.y));
 
 	if (is_spandrel) {
 		if (in_arcade && is_soffit) {
@@ -2507,4 +2517,243 @@ fn eval_highrise_lights(
 func HighriseLightWGSLAt(group, texBinding, bufBinding uint32) string {
 	return fmt.Sprintf("@group(%d) @binding(%d) var house_room_tex: texture_2d<f32>;\n@group(%d) @binding(%d) var<uniform> house_lights: HighriseLightUniform;\n%s",
 		group, texBinding, group, bufBinding, highriseLightFunctionsWGSL)
+}
+
+const (
+	voxelMinX = -340.0
+	voxelMaxX = 140.0
+	voxelMinY = -4.0
+	voxelMaxY = 284.0
+	voxelMinZ = -120.0
+	voxelMaxZ = 480.0
+
+	voxelNX            = 480
+	voxelNY            = 288
+	voxelNZ            = 600
+	voxelWordsY        = voxelNY / 32 // 9 u32s per (x,z) column
+	voxelWordN         = voxelNX * voxelNZ * voxelWordsY
+	VoxelOccBufferSize = voxelWordN * 4 // 10,368,000 bytes (~10.4 MB)
+)
+
+type voxelOccSystem struct {
+	buf *gpu.Buffer
+}
+
+func NewVoxelOccSystem(cx *core.Scope, dev *gpu.Device) (*voxelOccSystem, error) {
+	if dev == nil {
+		return nil, gpu.Error{Code: gpu.ErrDeviceLost, Message: "voxel_occ: nil device"}
+	}
+	buf, err := dev.CreateBuffer(cx, gpu.BufferDesc{
+		Label:    "street.voxel_occ.storage",
+		Size:     VoxelOccBufferSize,
+		Usage:    gpu.UsageStorage,
+		Retained: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create voxel occ buffer: %w", err)
+	}
+	return &voxelOccSystem{buf: buf}, nil
+}
+
+func (s *voxelOccSystem) Buffer() *gpu.Buffer {
+	if s == nil {
+		return nil
+	}
+	return s.buf
+}
+
+func isVoxelOccluderMaterial(mat streetMaterial) bool {
+	if mat.AlphaMode == "BLEND" || mat.AlphaMode == "MASK" || mat.PBR.Alpha < 0.95 {
+		return false
+	}
+	nl := strings.ToLower(mat.Name)
+	if strings.Contains(nl, "foliage") || strings.Contains(nl, "leaf") ||
+		strings.Contains(nl, "tree") || strings.Contains(nl, "shrub") ||
+		strings.Contains(nl, "hedge") || strings.Contains(nl, "flower") ||
+		strings.Contains(nl, "glass") || strings.Contains(nl, "lens") ||
+		strings.Contains(nl, "halo") || strings.Contains(nl, "glow") ||
+		strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") ||
+		strings.Contains(nl, "lamp") || strings.Contains(nl, "light") ||
+		strings.Contains(nl, "window") || strings.Contains(nl, "stack_light") ||
+		strings.Contains(nl, "stack_mall_glow") {
+		return false
+	}
+	return true
+}
+
+func (s *voxelOccSystem) BuildFromScene(dev *gpu.Device, sc *streetScene) {
+	if s == nil || dev == nil || sc == nil || len(sc.Instances) == 0 {
+		return
+	}
+	t0 := time.Now()
+	words := make([]uint32, voxelWordN)
+
+	setBit := func(p math3d.Vec3) {
+		if p.X < voxelMinX || p.X >= voxelMaxX || p.Y < voxelMinY || p.Y >= voxelMaxY || p.Z < voxelMinZ || p.Z >= voxelMaxZ {
+			return
+		}
+		ix := int(p.X - voxelMinX)
+		iy := int(p.Y - voxelMinY)
+		iz := int(p.Z - voxelMinZ)
+		if ix < 0 || ix >= voxelNX || iy < 0 || iy >= voxelNY || iz < 0 || iz >= voxelNZ {
+			return
+		}
+		idx := (ix*voxelNZ+iz)*voxelWordsY + (iy >> 5)
+		bit := uint32(1) << uint32(iy&31)
+		if atomic.LoadUint32(&words[idx])&bit == 0 {
+			atomic.OrUint32(&words[idx], bit)
+		}
+	}
+
+	matOcc := make([]bool, len(sc.Materials))
+	for i, m := range sc.Materials {
+		matOcc[i] = isVoxelOccluderMaterial(m)
+	}
+
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
+	}
+	var nextInst atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				ii := int(nextInst.Add(1) - 1)
+				if ii >= len(sc.Instances) {
+					return
+				}
+				inst := sc.Instances[ii]
+				if inst.WorldMax.X < voxelMinX || inst.WorldMin.X >= voxelMaxX ||
+					inst.WorldMax.Y < voxelMinY || inst.WorldMin.Y >= voxelMaxY ||
+					inst.WorldMax.Z < voxelMinZ || inst.WorldMin.Z >= voxelMaxZ {
+					continue
+				}
+				if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+					continue
+				}
+				sm := &sc.Meshes[inst.MeshID]
+				for _, p := range sm.Primitives {
+					if p.MaterialID >= 0 && p.MaterialID < len(matOcc) && !matOcc[p.MaterialID] {
+						continue
+					}
+					pos := p.Mesh.Positions
+					idx := p.Mesh.Indices
+					if len(pos) < 3 {
+						continue
+					}
+					triCount := len(idx) / 3
+					if len(idx) == 0 {
+						triCount = len(pos) / 3
+					}
+					for t := range triCount {
+						var i0, i1, i2 uint32
+						if len(idx) > 0 {
+							i0, i1, i2 = idx[t*3], idx[t*3+1], idx[t*3+2]
+						} else {
+							i0, i1, i2 = uint32(t*3), uint32(t*3+1), uint32(t*3+2)
+						}
+						if int(i0) >= len(pos) || int(i1) >= len(pos) || int(i2) >= len(pos) {
+							continue
+						}
+						wp0 := inst.World.TransformPoint(pos[i0])
+						wp1 := inst.World.TransformPoint(pos[i1])
+						wp2 := inst.World.TransformPoint(pos[i2])
+
+						tminX := min(wp0.X, min(wp1.X, wp2.X))
+						tmaxX := max(wp0.X, max(wp1.X, wp2.X))
+						tminY := min(wp0.Y, min(wp1.Y, wp2.Y))
+						tmaxY := max(wp0.Y, max(wp1.Y, wp2.Y))
+						tminZ := min(wp0.Z, min(wp1.Z, wp2.Z))
+						tmaxZ := max(wp0.Z, max(wp1.Z, wp2.Z))
+						if tmaxX < voxelMinX || tminX >= voxelMaxX ||
+							tmaxY < voxelMinY || tminY >= voxelMaxY ||
+							tmaxZ < voxelMinZ || tminZ >= voxelMaxZ {
+							continue
+						}
+
+						span := max(tmaxX-tminX, max(tmaxY-tminY, tmaxZ-tminZ))
+						if span <= 1.25 {
+							setBit(wp0)
+							setBit(wp1)
+							setBit(wp2)
+							setBit(wp0.Add(wp1).Add(wp2).Scale(1.0 / 3.0))
+							continue
+						}
+						steps := int(math.Ceil(float64(span)))
+						if steps > 10 {
+							steps = 10
+						}
+						inv := float32(1.0) / float32(steps)
+						for iu := 0; iu <= steps; iu++ {
+							u := float32(iu) * inv
+							for iv := 0; iv <= steps-iu; iv++ {
+								v := float32(iv) * inv
+								w := 1.0 - u - v
+								pt := math3d.Vec3{
+									X: wp0.X*w + wp1.X*u + wp2.X*v,
+									Y: wp0.Y*w + wp1.Y*u + wp2.Y*v,
+									Z: wp0.Z*w + wp1.Z*u + wp2.Z*v,
+								}
+								setBit(pt)
+							}
+						}
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*4)
+	dev.WriteBuffer(s.buf, 0, raw)
+	fmt.Printf("Voxel occlusion grid built (%dx%dx%d, %.1f MB) in %.1fms\n",
+		voxelNX, voxelNY, voxelNZ, float64(len(raw))/(1024*1024), time.Since(t0).Seconds()*1000)
+}
+
+const voxelOccFunctionsWGSL = `
+fn voxel_is_solid(p: vec3<f32>) -> bool {
+	if (p.x < -340.0 || p.x >= 140.0 || p.y < -4.0 || p.y >= 284.0 || p.z < -120.0 || p.z >= 480.0) {
+		return false;
+	}
+	let ix = min(u32(p.x + 340.0), 479u);
+	let iy = min(u32(p.y + 4.0), 287u);
+	let iz = min(u32(p.z + 120.0), 599u);
+	let word_idx = (ix * 600u + iz) * 9u + (iy >> 5u);
+	let bit = 1u << (iy & 31u);
+	return (voxel_occ[word_idx] & bit) != 0u;
+}
+
+fn eval_voxel_visibility(world_pos: vec3<f32>, light_pos: vec3<f32>, dist_to_light: f32) -> f32 {
+	if (dist_to_light <= 2.4) {
+		return 1.0;
+	}
+	let dir = (light_pos - world_pos) / dist_to_light;
+	let t0 = 1.25;
+	let t1 = dist_to_light - 1.05;
+	if (t1 <= t0) {
+		return 1.0;
+	}
+	let span = t1 - t0;
+	var hits: u32 = 0u;
+	let steps: u32 = select(6u, 8u, span > 10.0);
+	let inv_steps = 1.0 / f32(steps);
+	for (var i: u32 = 0u; i < steps; i = i + 1u) {
+		let t = t0 + span * ((f32(i) + 0.5) * inv_steps);
+		if (voxel_is_solid(world_pos + dir * t)) {
+			hits = hits + 1u;
+			if (hits >= 2u) {
+				return 0.08;
+			}
+		}
+	}
+	return select(1.0, 0.35, hits == 1u);
+}
+`
+
+func VoxelOccWGSLAt(group, binding uint32) string {
+	return fmt.Sprintf("@group(%d) @binding(%d) var<storage, read> voxel_occ: array<u32>;\n%s",
+		group, binding, voxelOccFunctionsWGSL)
 }
