@@ -926,6 +926,62 @@ func TestRenderAnimeModeShowcase(t *testing.T) {
 			tgt:  math3d.Vec3{X: -2.2, Y: 25.5, Z: 352.0},
 			fov:  52,
 		},
+		{
+			name: "anime_05_south_sky_sunset.png",
+			hour: 17.50,
+			pos:  math3d.Vec3{X: -164.7, Y: 52.4, Z: 396.0},
+			tgt:  math3d.Vec3{X: -155.0, Y: 74.0, Z: 530.0},
+			fov:  52,
+		},
+		{
+			name: "anime_06_summer_sky_day.png",
+			hour: 13.50,
+			pos:  math3d.Vec3{X: 14.2, Y: 51.15, Z: 556.0},
+			tgt:  math3d.Vec3{X: 25.0, Y: 88.0, Z: 260.0},
+			fov:  52,
+		},
+		{
+			name: "anime_07_wide_skyline_sunset.png",
+			hour: 17.50,
+			pos:  math3d.Vec3{X: 5.2, Y: 52.9, Z: 422.0},
+			tgt:  math3d.Vec3{X: -220.0, Y: 66.0, Z: 380.0},
+			fov:  52,
+		},
+		{
+			name: "anime_08_wide_skyline_day.png",
+			hour: 13.50,
+			pos:  math3d.Vec3{X: 5.2, Y: 52.9, Z: 422.0},
+			tgt:  math3d.Vec3{X: -220.0, Y: 66.0, Z: 380.0},
+			fov:  52,
+		},
+		{
+			name: "anime_09_fig1_street_18h.png",
+			hour: 18.00,
+			pos:  math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0},
+			tgt:  math3d.Vec3{X: -2.2, Y: 44.5, Z: 352.0},
+			fov:  52,
+		},
+		{
+			name: "anime_10_fig2_zenith_18h.png",
+			hour: 18.00,
+			pos:  math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0},
+			tgt:  math3d.Vec3{X: -2.2, Y: 420.0, Z: 352.0},
+			fov:  52,
+		},
+		{
+			name: "anime_11_midpitch_18h.png",
+			hour: 18.00,
+			pos:  math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0},
+			tgt:  math3d.Vec3{X: -2.2, Y: 105.0, Z: 352.0},
+			fov:  52,
+		},
+		{
+			name: "anime_12_zenith_day.png",
+			hour: 13.50,
+			pos:  math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0},
+			tgt:  math3d.Vec3{X: -2.2, Y: 420.0, Z: 352.0},
+			fov:  52,
+		},
 	}
 
 	_ = os.MkdirAll(outDir, 0o755)
@@ -964,4 +1020,3 @@ func TestRenderAnimeModeShowcase(t *testing.T) {
 		t.Logf("wrote %s (%dx%d, hw=%v)", p, img.Bounds().Dx(), img.Bounds().Dy(), surf.hw)
 	}
 }
-

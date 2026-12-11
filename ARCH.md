@@ -69,7 +69,7 @@
 ### 阶段 E：主场景前向渲染（4x MSAA）
 主 RenderPass 按以下顺序绘制：
 1. **程序化天空盒**（`fs_sky` in [sky_atmosphere.go](file:///Users/raku/repos/others/street-nsgo/sky_atmosphere.go)）
-   - 绘制天际线渐变、西方三段式晚霞、太阳/月亮圆盘与光晕、闪烁星空、双层 FBM 流动云层（含日落暗云剪影）以及穿过云隙的丁达尔光束。
+   - 绘制天际线渐变（支持 80s Cel / 赛璐珞水粉天空色阶）、西方三段式晚霞、太阳/月亮圆盘与光晕、闪烁星空、从地平线入道云到 90° 天顶无缝衔接的 3D 各向同性积云系统（$L^4$ 平滑球冠并集 `sky_puffs3` + 三轴旋转 `sky_dome_macro` 4 阶赛璐珞体积光影）以及穿过云隙的丁达尔光束。
 2. **静态合批各管线桶**（[renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L2852-L2859)）
    - `Opaque` / `DoubleSided` / `AlphaMask`：执行 `shade_street_surface`，累加 CSM 阴影、半球 IBL、The Stack 3D 室内光 + 天光反弹、商店街 1024 盏 3D 灯光 + 街巷漫反射 GI、以及雨天湿润压暗/降粗糙度效果。
    - `Custom0`（灯笼）：中心灯泡高光 + 和纸次表面散射渐变。
