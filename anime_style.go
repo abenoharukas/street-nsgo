@@ -138,13 +138,18 @@ fn anime_gouache_pigment(c_in: vec3<f32>, sat_boost: f32) -> vec3<f32> {
 	return clamp(sat * 0.94 + vec3<f32>(0.012, 0.013, 0.020), vec3<f32>(0.0), vec3<f32>(1.2));
 }
 
-// Iconic 80s anime glass reflection: twin parallel diagonal white/sky highlight bands (one wide + one thin).
+// Iconic 80s anime glass reflection: twin parallel diagonal white/sky highlight bands (one wide + one thin),
+// automatically band-limited at long distance so skyscraper facades never moire-shimmer.
 fn anime_glass_bands(x: f32, fw: f32) -> f32 {
+	let fade = 1.0 - smoothstep(0.14, 0.36, fw);
+	if (fade <= 0.001) {
+		return 0.0;
+	}
 	let f = fract(x);
-	let w = clamp(fw * 1.2, 0.006, 0.08);
-	let b1 = smoothstep(0.18 - w, 0.18 + w, f) * (1.0 - smoothstep(0.40 - w, 0.40 + w, f));
+	let w = clamp(fw * 1.25, 0.006, 0.10);
+	let b1 = smoothstep(0.18 - w, 0.18 + w, f) * (1.0 - smoothstep(0.40 - w, 0.40 + w, f)) * (1.0 - smoothstep(1.0 - w, 1.0, f));
 	let b2 = smoothstep(0.49 - w, 0.49 + w, f) * (1.0 - smoothstep(0.56 - w, 0.56 + w, f));
-	return max(b1, b2);
+	return max(b1, b2) * fade;
 }
 
 // Quantizes continuous 3D point/room light pools into 2-3 painted airbrush + gouache bands.
@@ -224,11 +229,17 @@ fn shade_anime_surface(
 	let detail_fade = 1.0 - smoothstep(42.0, 155.0, dist);
 
 	let wuv = anime_world_uv(world_pos, geom_n);
+	// Derivative-based Nyquist filter (procedural mipmapping) prevents sparkling/shimmering on grazing roads & mid-distance facades.
+	let wuv_fw = max(abs(dpdx(wuv.x)) + abs(dpdy(wuv.x)), abs(dpdx(wuv.y)) + abs(dpdy(wuv.y)));
+	let tooth_aa = (1.0 - smoothstep(0.024, 0.070, wuv_fw)) * detail_fade;
+	let streak_aa = (1.0 - smoothstep(0.055, 0.160, wuv_fw)) * detail_fade;
+	let med_aa = (1.0 - smoothstep(0.35, 1.10, wuv_fw)) * detail_fade;
+
 	// Diagonal 42-degree flat-brush gouache bristle strokes (anisotropic: fine across bristles, long along stroke).
 	let rot_uv = vec2<f32>(wuv.x * 0.74 + wuv.y * 0.67, -wuv.x * 0.67 + wuv.y * 0.74);
-	let brush_str = anime_vnoise(vec2<f32>(rot_uv.x * 5.8, rot_uv.y * 0.72));
-	let brush_med = anime_fbm3(wuv * 0.42);
-	let paper_tooth = anime_vnoise(wuv * 11.5) - 0.5;
+	let brush_str = mix(0.5, anime_vnoise(vec2<f32>(rot_uv.x * 5.8, rot_uv.y * 0.72)), streak_aa);
+	let brush_med = mix(0.5, anime_fbm3(wuv * 0.42), med_aa);
+	let paper_tooth = (anime_vnoise(wuv * 11.5) - 0.5) * tooth_aa;
 
 	var albedo = anime_gouache_pigment(raw_base, select(1.24, 1.32, is_cel));
 
@@ -241,10 +252,11 @@ fn shade_anime_surface(
 			let sun_warm_wash = albedo * vec3<f32>(1.10, 1.04, 0.94) + vec3<f32>(0.018, 0.010, 0.0);
 			albedo = mix(albedo, damp_tint, smoothstep(0.47, 0.70, big_wash) * 0.52);
 			albedo = mix(albedo, sun_warm_wash, (1.0 - smoothstep(0.28, 0.50, big_wash)) * 0.42 * (1.0 - damp * 0.6));
-			albedo = albedo * (1.0 + ((brush_str - 0.5) * 0.08 + paper_tooth * 0.045) * detail_fade);
+			albedo = albedo * (1.0 + (brush_str - 0.5) * 0.08 + paper_tooth * 0.045);
 		} else if (is_foliage) {
 			// Poster-color foliage dabs: discrete painted leaf clusters with cyan-emerald shadow shift & yellow-lime sun dabs.
-			let leaf_dab = anime_fbm3(wuv * 1.65 + vec2<f32>(world_pos.y * 0.7, 2.3));
+			let leaf_aa = 1.0 - smoothstep(0.14, 0.42, wuv_fw);
+			let leaf_dab = mix(0.48, anime_fbm3(wuv * 1.65 + vec2<f32>(world_pos.y * 0.7, 2.3)), leaf_aa);
 			let dab_hi = smoothstep(0.52, 0.60, leaf_dab);
 			let dab_lo = 1.0 - smoothstep(0.36, 0.45, leaf_dab);
 			albedo = mix(albedo, albedo * vec3<f32>(1.22, 1.26, 0.82) + vec3<f32>(0.02, 0.035, 0.0), dab_hi * 0.55);
@@ -252,10 +264,11 @@ fn shade_anime_surface(
 		} else {
 			// Architecture / concrete / towers: vertical rain-drip staining + diagonal gouache flat-brush streaks.
 			let is_vert = step(abs(geom_n.y), 0.55);
+			let drip_aa = (1.0 - smoothstep(0.16, 0.48, wuv_fw)) * detail_fade;
 			let rain_drip = anime_vnoise(vec2<f32>(wuv.x * 1.45, world_pos.y * 0.24) + vec2<f32>(4.2, 1.7));
-			let stain_mask = smoothstep(0.54, 0.76, rain_drip) * is_vert * detail_fade;
+			let stain_mask = smoothstep(0.54, 0.76, rain_drip) * is_vert * drip_aa;
 			albedo = mix(albedo, albedo * vec3<f32>(0.78, 0.77, 0.90), stain_mask * 0.34);
-			let stroke = ((brush_str - 0.5) * 0.11 + (brush_med - 0.5) * 0.08 + paper_tooth * 0.04) * detail_fade;
+			let stroke = (brush_str - 0.5) * 0.11 + (brush_med - 0.5) * 0.08 + paper_tooth * 0.04;
 			albedo = albedo * (1.0 + stroke);
 		}
 	}
@@ -327,7 +340,7 @@ fn shade_anime_surface(
 		surface_rgb = surface_rgb + rim_tint * (rim_band * 0.24);
 	} else {
 		// Gouache Background: brushwork-modulated 3-tone poster-color wash!
-		let brush_edge = ((brush_str - 0.5) * 0.15 + (brush_med - 0.5) * 0.11) * detail_fade;
+		let brush_edge = (brush_str - 0.5) * 0.15 + (brush_med - 0.5) * 0.11;
 		let g_signal = clamp((ndl_raw * 0.58 + 0.42) * mix(0.24, 1.0, eff_shadow) * occ + brush_edge, 0.0, 1.0);
 		let b1 = smoothstep(0.28, 0.40, g_signal);
 		let b2 = smoothstep(0.52, 0.66, g_signal);
@@ -513,12 +526,12 @@ fn anime_post_noise(p: vec2<f32>) -> f32 {
 }
 `
 
-// animeInkPassWGSL draws screen-space hand-drawn outlines & colored-pencil background strokes:
+// animeInkPassWGSL draws temporally rock-solid outlines & colored-pencil background strokes:
+//   - Zero screen-space UV warping on scene_tex (eliminates heat-haze refraction & shower-door shimmering!)
 //   - Linear inverse depth 1/z (planar-invariant, zero false contours on angled streets/facades!) + 3D normal creases
-//   - Gouache background: static screen-space hand-drawn micro-bend (~0.65px), brush-pressure thick/thin & broken gaps,
-//     and 55% local paint color tinting (colored-pencil look!)
-//   - Cel subjects: crisp warm-sepia/charcoal cel ink with 12fps stepped temporal Line Boil!
-//   - Far lines dissolve into atmospheric haze; bright glowing lamps/lanterns suppress black lines automatically.
+//   - Exact 1-texel G-buffer neighborhood sampling (no sub-texel nearest-neighbor snapping flicker)
+//   - Gouache background: delicate colored-pencil tinting; Cel subjects: crisp warm-sepia/charcoal cel ink
+//   - Far lines dissolve smoothly into atmospheric haze; bright glowing lamps/lanterns suppress black lines automatically.
 var animeInkPassWGSL = animeFullscreenVertexWGSL + animePostCommonWGSL + `
 @group(0) @binding(0) var<uniform> u: AnimePostUniform;
 @group(0) @binding(1) var scene_tex: texture_2d<f32>;
@@ -541,30 +554,15 @@ fn anime_inv_z(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_anime_ink(in: AnimeFSOut) -> @location(0) vec4<f32> {
 	let texel = u.screen.xy;
-	let px = in.uv / max(texel, vec2<f32>(1e-5, 1e-5));
-	let g0 = textureSampleLevel(gbuf_tex, pt_samp, in.uv, 0.0);
-	let cls0 = g0.a;
-
-	let is_sky = (cls0 < 0.05);
-	let is_cel = (cls0 >= 0.62 && cls0 < 0.88);
-	let is_lum = (cls0 >= 0.88);
-
-	// 1. Static hand-drawn paper micro-bend on Gouache Background (~0.62px, fixed in time like a painted board)
-	let bg_wx = anime_post_noise(px * 0.032 + vec2<f32>(11.3, 4.7)) - 0.5;
-	let bg_wy = anime_post_noise(px * 0.032 + vec2<f32>(37.9, 19.1)) - 0.5;
-	let static_wobble = vec2<f32>(bg_wx, bg_wy) * texel * 1.25 * select(1.0, 0.35, is_cel);
-
-	// 2. 12fps Stepped Temporal Line-Boil ONLY on Cel Subjects (two/three-frame animation cel registration jitter)
-	let t12 = u.timing.y * 12.0;
-	let boil_seed = floor(t12 + 0.01) * 17.13;
-	let bx = anime_post_noise(px * 0.055 + vec2<f32>(boil_seed, boil_seed * 0.73)) - 0.5;
-	let by = anime_post_noise(px * 0.055 + vec2<f32>(boil_seed * 1.31 + 9.2, boil_seed)) - 0.5;
-	let cel_boil = vec2<f32>(bx, by) * texel * 1.15 * select(0.0, 1.0, is_cel);
-
 	let uv_min = texel * 0.5;
 	let uv_max = vec2<f32>(1.0, 1.0) - uv_min;
-	let uv = clamp(in.uv + static_wobble + cel_boil, uv_min, uv_max);
+	let uv = clamp(in.uv, uv_min, uv_max);
 
+	let gc = textureSampleLevel(gbuf_tex, pt_samp, uv, 0.0);
+	let cls0 = gc.a;
+	let is_lum = (cls0 >= 0.88);
+
+	// Sample rendered 4x MSAA scene at exact unwarped UV so straight architecture & distant windows never refract!
 	let src = textureSampleLevel(scene_tex, lin_samp, uv, 0.0);
 	let luma = dot(src.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
 	let peak = max(src.r, max(src.g, src.b));
@@ -574,15 +572,9 @@ fn fs_anime_ink(in: AnimeFSOut) -> @location(0) vec4<f32> {
 
 	let zc = anime_inv_z(uv);
 	let dist_m = 1.0 / max(zc, 1e-5);
-	if (is_sky && dist_m > 3500.0) {
-		// Check immediate neighbors so outer silhouette edges against the sky still catch cleanly!
-	}
 
-	// Radius tapers gently with distance: delicate colored-pencil strokes on Gouache Background, bolder pen on Cel Subjects.
-	let base_rad = select(0.92, 1.15, is_cel);
-	let r_scale = base_rad * mix(1.0, 0.58, smoothstep(22.0, 190.0, dist_m));
-	let step_uv = texel * r_scale;
-
+	// Exact 1-texel cross offset lands dead-center on adjacent G-buffer & depth texels (zero sub-texel point-snap jitter).
+	let step_uv = texel;
 	let uv_n = clamp(uv + vec2<f32>(0.0, -step_uv.y), uv_min, uv_max);
 	let uv_s = clamp(uv + vec2<f32>(0.0,  step_uv.y), uv_min, uv_max);
 	let uv_w = clamp(uv + vec2<f32>(-step_uv.x, 0.0), uv_min, uv_max);
@@ -605,7 +597,6 @@ fn fs_anime_ink(in: AnimeFSOut) -> @location(0) vec4<f32> {
 	let big_sil = smoothstep(0.18, 0.48, rel_span);
 
 	// 3D geometric normal crease detection
-	let gc = textureSampleLevel(gbuf_tex, pt_samp, uv, 0.0);
 	let gn = textureSampleLevel(gbuf_tex, pt_samp, uv_n, 0.0);
 	let gs = textureSampleLevel(gbuf_tex, pt_samp, uv_s, 0.0);
 	let gw = textureSampleLevel(gbuf_tex, pt_samp, uv_w, 0.0);
@@ -630,32 +621,27 @@ fn fs_anime_ink(in: AnimeFSOut) -> @location(0) vec4<f32> {
 		if (ge.a > 0.05) { n_diff = max(n_diff, 1.0 - dot(nc, ne)); }
 	}
 	// Suppress internal normal creases at long distance where sub-pixel mullions/diamond grids would clutter.
-	let crease_dist_fade = 1.0 - smoothstep(42.0, 145.0, dist_m);
-	let crease = smoothstep(0.34, 0.68, n_diff) * 0.56 * crease_dist_fade;
+	let crease_dist_fade = 1.0 - smoothstep(40.0, 135.0, dist_m);
+	let crease = smoothstep(0.34, 0.68, n_diff) * 0.52 * crease_dist_fade;
 
 	let edge_cel = (max_cls >= 0.62 && max_cls < 0.88);
 	let edge_thin = (gc.a > 0.05 && gc.a < 0.36 && max_cls < 0.60);
 
 	var edge = max(silhouette * (0.72 + 0.28 * big_sil), crease);
 	if (edge_thin) {
-		edge = edge * 0.46;
+		edge = edge * 0.44;
 	}
-
-	// Brush pressure & natural broken-line gaps on Gouache Background (cel lines stay unbroken!)
 	if (!edge_cel) {
-		let pressure = anime_post_noise(px * 0.018 + vec2<f32>(5.4, 21.8)) * 0.65 +
-			anime_post_noise(px * 0.062 + vec2<f32>(19.3, 2.7)) * 0.35;
-		// Allow outer silhouettes to stay mostly continuous while inner creases swell and break like colored pencil.
-		let gap_mask = smoothstep(0.32, 0.60, pressure + big_sil * 0.28);
-		edge = edge * gap_mask * mix(0.48, 0.86, pressure);
+		// Gouache background uses softer colored-pencil weight than foreground cel ink, with zero screen-space noise crawling.
+		edge = edge * mix(0.62, 0.82, big_sil);
 	} else {
-		edge = clamp(edge * 1.14, 0.0, 1.0);
+		edge = clamp(edge * 1.08, 0.0, 1.0);
 	}
 
 	// Distance atmospheric fade & luminous light-source line suppression (never draw black wire through glowing lamps!)
-	let far_fade = 1.0 - smoothstep(105.0, 380.0, dist_m) * 0.86;
+	let far_fade = 1.0 - smoothstep(90.0, 340.0, dist_m) * 0.88;
 	let lum_suppress = (1.0 - smoothstep(0.76, 1.16, max(luma, peak * 0.85))) * select(1.0, 0.06, gc.a >= 0.88);
-	let max_edge = select(0.68, 0.92, edge_cel);
+	let max_edge = select(0.66, 0.90, edge_cel);
 	edge = clamp(edge * far_fade * lum_suppress, 0.0, max_edge);
 
 	// Colored-pencil tinting on Gouache Background (70% shifted toward cobalt/umber darkened local paint color)
@@ -746,10 +732,10 @@ fn fs_anime_glow_v(in: AnimeFSOut) -> @location(0) vec4<f32> {
 `
 
 // animeStandPassWGSL simulates the 1980s Rostrum Photography Stand & 35mm Fujicolor Film optical pass:
-//   - Subtle 12fps film-gate micro-weave (~0.16px) & edge-only optical chromatic fringe
-//   - 0.7px rostrum stand micro-softness (20% neighbor bleed melts harsh digital pixels into painted acrylic warmth)
+//   - Zero temporal frame-gate weave or animated grain buzzing (rock-solid distant architecture & signage)
+//   - Gentle optical chromatic warmth near outer corners & subtle acrylic softness
 //   - Amber -> Crimson film-base Halation + creamy Pro-Mist diffusion (screen-wrapped into shadows, keeping light cores crisp)
-//   - Vintage cobalt-violet shadow film-base lift + delicate 12fps 35mm film grain & warm vignette.
+//   - Vintage cobalt-violet shadow film-base lift & warm vignette.
 var animeStandPassWGSL = animeFullscreenVertexWGSL + animePostCommonWGSL + `
 @group(0) @binding(0) var<uniform> u: AnimePostUniform;
 @group(0) @binding(1) var ink_tex: texture_2d<f32>;
@@ -761,32 +747,27 @@ fn fs_anime_stand(in: AnimeFSOut) -> @location(0) vec4<f32> {
 	let texel = u.screen.xy;
 	let uv_min = texel * 0.5;
 	let uv_max = vec2<f32>(1.0, 1.0) - uv_min;
+	let uv = clamp(in.uv, uv_min, uv_max);
 
-	// 1. 12fps Rostrum film-gate weave (ultra-subtle ~0.16px organic frame registration)
-	let f12 = floor(u.timing.y * 12.0 + 0.01);
-	let gw_x = (anime_post_hash(vec2<f32>(f12, 3.7)) - 0.5) * 0.30;
-	let gw_y = (anime_post_hash(vec2<f32>(f12, 19.3)) - 0.5) * 0.30;
-	let uv = clamp(in.uv + vec2<f32>(gw_x, gw_y) * texel, uv_min, uv_max);
-
-	// 2. Peripheral lens chromatic fringe (0 at center, ~0.48px near corners)
+	// 1. Subtle peripheral lens chromatic warmth (0 at center, ~0.16px near extreme corners so corner text stays sharp)
 	let centered = uv - vec2<f32>(0.5, 0.5);
 	let r2 = dot(centered, centered);
-	let ca_off = centered * (r2 * 1.85) * texel;
+	let ca_off = centered * (r2 * 0.60) * texel;
 
 	let c0 = textureSampleLevel(ink_tex, lin_samp, uv, 0.0);
 	let cr = textureSampleLevel(ink_tex, lin_samp, clamp(uv + ca_off, uv_min, uv_max), 0.0).r;
 	let cb = textureSampleLevel(ink_tex, lin_samp, clamp(uv - ca_off, uv_min, uv_max), 0.0).b;
-	var col = vec3<f32>(mix(c0.r, cr, 0.65), c0.g, mix(c0.b, cb, 0.65));
+	var col = vec3<f32>(mix(c0.r, cr, 0.35), c0.g, mix(c0.b, cb, 0.35));
 
-	// 3. Rostrum photography stand 0.7px micro-softness (blends 20% of 0.7px neighborhood)
-	let s_off = texel * 0.70;
+	// 2. Subtle rostrum stand acrylic micro-softness (10% blend of 0.55px neighborhood, preserving crisp distant details)
+	let s_off = texel * 0.55;
 	let n1 = textureSampleLevel(ink_tex, lin_samp, clamp(uv + vec2<f32>( s_off.x,  s_off.y), uv_min, uv_max), 0.0).rgb;
 	let n2 = textureSampleLevel(ink_tex, lin_samp, clamp(uv + vec2<f32>(-s_off.x,  s_off.y), uv_min, uv_max), 0.0).rgb;
 	let n3 = textureSampleLevel(ink_tex, lin_samp, clamp(uv + vec2<f32>( s_off.x, -s_off.y), uv_min, uv_max), 0.0).rgb;
 	let n4 = textureSampleLevel(ink_tex, lin_samp, clamp(uv + vec2<f32>(-s_off.x, -s_off.y), uv_min, uv_max), 0.0).rgb;
-	col = mix(col, (n1 + n2 + n3 + n4) * 0.25, 0.20);
+	col = mix(col, (n1 + n2 + n3 + n4) * 0.25, 0.10);
 
-	// 4. 80s Film Halation (inner warm amber -> outer crimson-red film-base bounce) + Pro-Mist diffusion
+	// 3. 80s Film Halation (inner warm amber -> outer crimson-red film-base bounce) + Pro-Mist diffusion
 	let g_inner = textureSampleLevel(glow_tex, lin_samp, uv, 0.0);
 	let h_step = texel * 6.5;
 	let g_wide = (
@@ -806,15 +787,9 @@ fn fs_anime_stand(in: AnimeFSOut) -> @location(0) vec4<f32> {
 	// Screen-like optical wrap: blooms gently into surrounding cobalt shadows without blowing out white paint.
 	col = col + optical_add * (1.0 - 0.58 * clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
 
-	// 5. Vintage 80s Fujicolor film shadow lift (subtle cobalt-violet shadow floor) + 12fps 35mm film grain + vignette
+	// 4. Vintage 80s Fujicolor film shadow lift (subtle cobalt-violet shadow floor) + warm vignette
 	let lift = mix(vec3<f32>(0.010, 0.012, 0.026), vec3<f32>(0.014, 0.015, 0.034), u.timing.z);
 	col = col + lift * (1.0 - clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
-
-	let px = uv / max(texel, vec2<f32>(1e-5, 1e-5));
-	let grain_n = anime_post_hash(floor(px) + vec2<f32>(f12 * 13.7, f12 * 7.3)) - 0.5;
-	let luma = dot(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-	let grain_weight = 0.022 * (1.0 - abs(luma * 2.0 - 1.0) * 0.55);
-	col = col + vec3<f32>(grain_n * grain_weight, grain_n * grain_weight * 0.95, grain_n * grain_weight * 1.06);
 
 	let vig = 1.0 - smoothstep(0.18, 0.78, r2) * 0.16;
 	col = clamp(col * vig, vec3<f32>(0.0), vec3<f32>(1.0));

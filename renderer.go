@@ -797,20 +797,15 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 	// Thin dielectric water-film Fresnel: keeps granite stone paver texture visible in foreground
 	// while standing puddles & wet paver tops keep continuous water sheen all the way to the camera's feet.
 	if (atmo.hemi_ground.w > 0.5) {
-		// 80s Anime Water-Wave Ribbon Reflections: deep cobalt-indigo wet base + colorful neon/lantern/sunset
-		// horizontal water ribbons (broad & relaxed in foreground, fine silk bands in distance, 12fps stepped shimmer!).
-		let t12 = atmo.rose_color.w;
-		let cam_r = normalize(vec3<f32>(atmo.cam_right.x, 0.0, atmo.cam_right.z));
-		let cam_f = normalize(vec3<f32>(atmo.cam_fwd.x, 0.0, atmo.cam_fwd.z));
-		let rel_xz = in.world_pos - camera.eye.xyz;
-		let u_lat = dot(rel_xz, cam_r);
-		let v_fwd = max(dot(rel_xz, cam_f), 1.5);
-		// Logarithmic perspective wave coordinate: broad near camera's feet, silky in the distance!
-		let q_depth = log(v_fwd + 1.2) * 10.5;
-		let warp = pg_wet_noise(vec2<f32>(u_lat * 0.32, q_depth * 0.95 + t12 * 1.2)) - 0.5;
-		let wave_field = pg_wet_fbm2(vec2<f32>(u_lat * 0.24 + warp * 1.25, q_depth * 2.15 - t12 * 1.65));
-		let ribbon = smoothstep(0.44, 0.49, wave_field);
-		let crest = smoothstep(0.64, 0.69, wave_field);
+		// 80s Anime Water-Wave Ribbon Reflections: world-anchored wet puddles with distance band-limiting
+		// so rotating the camera never slides waves across asphalt and distant roads never shimmer.
+		let t_wave = atmo.hemi_sky.w * 0.45;
+		let wp = in.world_pos.xz;
+		let wave_fade = 1.0 - smoothstep(28.0, 115.0, dist);
+		let warp = pg_wet_noise(vec2<f32>(wp.x * 0.30, wp.y * 0.30 + t_wave * 0.8)) - 0.5;
+		let wave_field = pg_wet_fbm2(vec2<f32>(wp.x * 0.28 + warp * 1.1, wp.y * 0.55 - t_wave * 1.1));
+		let ribbon = mix(0.45, smoothstep(0.44, 0.50, wave_field), wave_fade);
+		let crest = smoothstep(0.64, 0.70, wave_field) * wave_fade;
 
 		let night_w = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
 		// Separate colorful neon/lantern/sunset reflection highlights from neutral overcast sky sheen
