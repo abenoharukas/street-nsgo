@@ -5,6 +5,7 @@ go 1.27.5
 tool github.com/nsgo-dev/nsgo/cmd/nsgo
 
 require (
+	github.com/ebitengine/purego v0.11.3
 	github.com/nsgo-dev/game v0.4.0-rc.3.0.20261205013953-cf5a36b751bc
 	github.com/nsgo-dev/nsgo v0.5.1-nightly.20261208.0.20261209102352-81128a998b76
 )
@@ -15,7 +16,6 @@ require (
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
-	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/gdamore/encoding v1.0.1 // indirect
 	github.com/gdamore/tcell/v3 v3.6.0 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect

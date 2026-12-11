@@ -19,7 +19,7 @@ func TestFlyCameraDoubleSpaceClimbAndAltitudeBoost(t *testing.T) {
 		cam.step(1.0/60.0, 0, 0, false, false, false, false, nil)
 	}
 
-	// Second Space tap within 400ms enters creative flight.
+	// Second Space tap within 450ms enters creative flight.
 	cam.onSpacePressed(t0.Add(150*time.Millisecond), nil)
 	if !cam.isFlying() {
 		t.Fatalf("expected FLY mode after double-tap Space")
@@ -41,7 +41,7 @@ func TestFlyCameraDoubleSpaceClimbAndAltitudeBoost(t *testing.T) {
 		t.Fatalf("expected vertical speed boost above 1.5x base (%.1f), got %.1f", flyMoveSpeed*1.5, cam.vel.Y)
 	}
 
-	// Holding Shift/Q descends back to the ground and automatically lands in walk mode.
+	// Holding Shift descends back to the ground and automatically lands in walk mode.
 	for range 600 {
 		if !cam.step(dt, 0, 0, false, true, false, false, nil) {
 			break

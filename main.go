@@ -37,7 +37,7 @@ const (
 	moveHorizAccel       = 14.0
 	flyCoastAccel        = 5.0
 	pitchLimitRad        = math.Pi/2 - 0.08
-	spaceDoubleTapWindow = 400 * time.Millisecond
+	spaceDoubleTapWindow = 450 * time.Millisecond
 	camNearPlane         = 1.2
 	camFarPlane          = 16000.0
 )
@@ -365,14 +365,20 @@ func Root(cx *core.Scope) core.Node {
 	cx.OnKey("9", toggleAnime)
 	cx.OnKey("c", toggleAnime)
 	cx.OnKey("r", setWalk)
-	// Claim Space at window scope so focused UI buttons don't swallow jump / double-tap flight.
-	cx.OnKey("space", func() {})
+	var spaceWasHeld bool
+	var spaceDownFromEvent bool
+	// Handle Space press via event-driven OnKeyWith (KeyAlways, non-repeating) so fast
+	// double-taps never drop between frames and focused UI buttons don't swallow Space.
+	cx.OnKeyWith("space", core.KeyOptions{When: core.KeyAlways}, func() {
+		spaceDownFromEvent = true
+		cam.onSpacePressed(time.Now(), loadedScene.Load())
+		flyModeSig.Set(cam.isFlying())
+	})
 
 	var renderer Renderer
 	var attached bool
 	var smoothFPS float64
 	var frameTick int
-	var spaceWasHeld bool
 	var lastPan core.Point
 	var panActive bool
 
@@ -679,28 +685,16 @@ func Root(cx *core.Scope) core.Node {
 				dt = 1.0 / 60.0
 			}
 			// Minecraft-style WASD ground walking + single-Space jump + double-Space creative flight.
-			var ahead, side float64
-			if core.KeyHeld(cx, "w") || core.KeyHeld(cx, "up") {
-				ahead += 1
-			}
-			if core.KeyHeld(cx, "s") || core.KeyHeld(cx, "down") {
-				ahead -= 1
-			}
-			if core.KeyHeld(cx, "d") || core.KeyHeld(cx, "right") {
-				side += 1
-			}
-			if core.KeyHeld(cx, "a") || core.KeyHeld(cx, "left") {
-				side -= 1
-			}
-			spaceHeld := core.KeyHeld(cx, "space")
-			if spaceHeld && !spaceWasHeld {
+			// On macOS, sampleFlightInput reads live CoreGraphics HID key state while foreground active,
+			// so Cmd+Shift+5 screen recording or IME Shift toggles can never leave WASD/Shift/Space stuck.
+			in := sampleFlightInput(cx)
+			if !in.space {
+				spaceDownFromEvent = false
+			} else if !spaceWasHeld && !spaceDownFromEvent {
 				cam.onSpacePressed(time.Now(), loadedScene.Load())
 			}
-			spaceWasHeld = spaceHeld
-			shiftHeld := core.KeyHeld(cx, "shift")
-			climbAlias := core.KeyHeld(cx, "e")
-			descendAlias := core.KeyHeld(cx, "q")
-			nowFlying := cam.step(dt, ahead, side, spaceHeld, shiftHeld, climbAlias, descendAlias, loadedScene.Load())
+			spaceWasHeld = in.space
+			nowFlying := cam.step(dt, in.ahead, in.side, in.space, in.shift, in.climb, in.descend, loadedScene.Load())
 			if nowFlying != flyModeSig.Get() {
 				flyModeSig.Set(nowFlying)
 			}
