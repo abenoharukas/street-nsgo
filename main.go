@@ -35,7 +35,7 @@ const (
 	flyCoastAccel        = 5.0
 	pitchLimitRad        = math.Pi/2 - 0.08
 	spaceDoubleTapWindow = 400 * time.Millisecond
-	camNearPlane         = 0.85
+	camNearPlane         = 1.2
 	camFarPlane          = 3500.0
 )
 
@@ -302,11 +302,11 @@ func Root(cx *core.Scope) core.Node {
 		if err != nil {
 			msg := err.Error()
 			loadErr.Store(&msg)
-			errSig.Set(msg)
+			cx.Post(func() { errSig.Set(msg) })
 			return
 		}
 		loadedScene.Store(sc)
-		statusSig.Set("Uploading GPU meshes & textures...")
+		cx.Post(func() { statusSig.Set("Uploading GPU meshes & textures...") })
 	}()
 
 	setOverview := func() {

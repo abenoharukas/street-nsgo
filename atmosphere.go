@@ -93,13 +93,149 @@ func sampleStackCurve(curve []stackCurvePt, hour float64) float64 {
 	return curve[0].val
 }
 
+// emissiveMatInfo mirrors streets/web/atmosphere.js:classifyEmissiveMaterial:
+// Canonical naming: Emissive_<Baked|Realtime>_<Warm|Daylight|Cool>[_<Office|Apt|Mall|Podium|Garden|Arcade>][_G<NN>][_Web|_glTF]
+// plus legacy Stack_*, CeilingLight_*, and PodiumCeilingLight_* aliases.
+type emissiveMatInfo struct {
+	mode     string      // "baked" or "realtime"
+	temp     string      // "warm", "daylight", "cool"
+	schedule string      // "office", "apartment", "mall", "garden"
+	group    int         // >= 0 when grouped (_G<NN>), -1 when ungrouped
+	isPodium bool        // role == "mall" || role == "podium"
+	isArcade bool        // role == "arcade"
+	peak     float64     // peak emissive intensity multiplier
+	color    math3d.Vec3 // linear RGB temperature color
+}
+
+func emissiveTempLinearColor(temp string) math3d.Vec3 {
+	switch temp {
+	case "daylight":
+		return atmoParseHexLinear("#dbeafe")
+	case "cool":
+		return atmoParseHexLinear("#eef6ff")
+	default:
+		return atmoParseHexLinear("#ffb969")
+	}
+}
+
+func classifyEmissiveMaterial(matName string) (emissiveMatInfo, bool) {
+	if matName == "" {
+		return emissiveMatInfo{}, false
+	}
+	parts := strings.Split(matName, "_")
+	if len(parts) >= 3 && strings.EqualFold(parts[0], "Emissive") {
+		mode := strings.ToLower(parts[1])
+		temp := strings.ToLower(parts[2])
+		if (mode == "baked" || mode == "realtime") && (temp == "warm" || temp == "daylight" || temp == "cool") {
+			var role string
+			group := -1
+			idx := 3
+			if idx < len(parts) {
+				cand := strings.ToLower(parts[idx])
+				switch cand {
+				case "office", "apt", "mall", "podium", "garden", "arcade":
+					role = cand
+					idx++
+				}
+			}
+			if idx < len(parts) && len(parts[idx]) >= 2 && (parts[idx][0] == 'G' || parts[idx][0] == 'g') {
+				if g, ok := parseTrailingGroupDigits(parts[idx][1:]); ok {
+					group = g
+				}
+			}
+			isPodium := role == "mall" || role == "podium"
+			isArcade := role == "arcade"
+			schedule := "garden"
+			switch {
+			case isPodium:
+				schedule = "mall"
+			case role == "office":
+				schedule = "office"
+			case role == "apt":
+				schedule = "apartment"
+			case group >= 0:
+				if temp == "daylight" {
+					schedule = "office"
+				} else {
+					schedule = "apartment"
+				}
+			case mode == "baked":
+				schedule = "mall"
+			}
+			peak := 2.5
+			if mode == "realtime" {
+				peak = 3.2
+			} else if isPodium {
+				peak = 2.2
+			} else if temp == "warm" {
+				peak = 2.7
+			}
+			return emissiveMatInfo{
+				mode:     mode,
+				temp:     temp,
+				schedule: schedule,
+				group:    group,
+				isPodium: isPodium,
+				isArcade: isArcade,
+				peak:     peak,
+				color:    emissiveTempLinearColor(temp),
+			}, true
+		}
+	}
+
+	// Legacy aliases (The Stack & Highrise House) mapped into the unified two-mode schema.
+	if strings.HasPrefix(matName, "Stack_Light_Daylight_G") {
+		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Daylight_G")); ok {
+			return emissiveMatInfo{mode: "baked", temp: "daylight", schedule: "office", group: g, peak: 2.4, color: emissiveTempLinearColor("daylight")}, true
+		}
+	}
+	if strings.HasPrefix(matName, "Stack_Light_Warm_G") {
+		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Warm_G")); ok {
+			return emissiveMatInfo{mode: "baked", temp: "warm", schedule: "apartment", group: g, peak: 2.7, color: emissiveTempLinearColor("warm")}, true
+		}
+	}
+	if strings.HasPrefix(matName, "Stack_Mall_Glow") {
+		return emissiveMatInfo{mode: "baked", temp: "daylight", schedule: "mall", group: -1, isPodium: true, peak: 2.0, color: emissiveTempLinearColor("daylight")}, true
+	}
+	if strings.HasPrefix(matName, "Stack_Light_Warm") {
+		return emissiveMatInfo{mode: "realtime", temp: "warm", schedule: "garden", group: -1, peak: 3.2, color: emissiveTempLinearColor("warm")}, true
+	}
+	if strings.HasPrefix(matName, "CeilingLight_Daylight_G") {
+		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "CeilingLight_Daylight_G")); ok {
+			return emissiveMatInfo{mode: "baked", temp: "daylight", schedule: "apartment", group: g, peak: 2.5, color: emissiveTempLinearColor("daylight")}, true
+		}
+	}
+	if strings.HasPrefix(matName, "CeilingLight_Warm_G") {
+		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "CeilingLight_Warm_G")); ok {
+			return emissiveMatInfo{mode: "baked", temp: "warm", schedule: "apartment", group: g, peak: 2.7, color: emissiveTempLinearColor("warm")}, true
+		}
+	}
+	if strings.HasPrefix(matName, "PodiumCeilingLight_") {
+		temp := "warm"
+		if strings.Contains(strings.ToLower(matName), "cool") {
+			temp = "cool"
+		}
+		return emissiveMatInfo{mode: "baked", temp: temp, schedule: "mall", group: -1, isPodium: true, peak: 2.2, color: emissiveTempLinearColor(temp)}, true
+	}
+	return emissiveMatInfo{}, false
+}
+
+func isBakedEmissiveMaterial(matName string) bool {
+	info, ok := classifyEmissiveMaterial(matName)
+	return ok && info.mode == "baked"
+}
+
+func isRealtimeEmissiveMaterial(matName string) bool {
+	info, ok := classifyEmissiveMaterial(matName)
+	return ok && info.mode == "realtime"
+}
+
 func isStackGroupedLight(matName string) bool {
-	return strings.HasPrefix(matName, "Stack_Light_") ||
-		strings.HasPrefix(matName, "Stack_Mall_Glow") ||
-		matName == "Stack_Ceiling_Slab" ||
-		strings.HasPrefix(matName, "CeilingLight_Daylight_G") ||
-		strings.HasPrefix(matName, "CeilingLight_Warm_G") ||
-		strings.HasPrefix(matName, "PodiumCeilingLight_")
+	if matName == "Stack_Ceiling_Slab" || strings.HasPrefix(matName, "Stack_Void_Portal") {
+		return true
+	}
+	_, ok := classifyEmissiveMaterial(matName)
+	return ok
 }
 
 func parseTrailingGroupDigits(s string) (int, bool) {
@@ -117,70 +253,45 @@ func parseTrailingGroupDigits(s string) (int, bool) {
 	return g, err == nil
 }
 
-// stackLampIntensity evaluates the emissive intensity for a grouped Stack fixture at hour.
-// Returns (intensity, true) for recognized Stack circuits, or (0, false) otherwise.
+// stackLampIntensity evaluates the 24h emissive intensity for any unified Emissive_<Baked|Realtime>_*
+// or legacy Stack / Highrise fixture at hour (ported 1:1 from streets/web/atmosphere.js:emissiveLampIntensity).
 func stackLampIntensity(matName string, hour, sunUpFactor float64) (float64, bool) {
-	if strings.HasPrefix(matName, "Stack_Light_Daylight_G") {
-		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Daylight_G")); ok {
-			rank := float64((g*19+7)%32) / 32.0
-			bright := 0.72 + 0.56*(float64((g*13+3)%32)/31.0)
-			occ := sampleStackCurve(stackOfficeCurve, hour)
-			if occ <= 0.001 {
-				return 0, true
-			}
-			return atmoSmoothstep(rank-0.015, rank+0.015, occ) * 2.4 * bright, true
-		}
-	}
-	if strings.HasPrefix(matName, "Stack_Light_Warm_G") {
-		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Warm_G")); ok {
-			rank := float64((g*23+11)%32) / 32.0
-			bright := 0.70 + 0.60*(float64((g*17+5)%32)/31.0)
-			occ := sampleStackCurve(stackApartmentCurve, hour)
-			if occ <= 0.001 {
-				return 0, true
-			}
-			return atmoSmoothstep(rank-0.015, rank+0.015, occ) * 2.7 * bright, true
-		}
-	}
-	if strings.HasPrefix(matName, "Stack_Mall_Glow") {
-		return sampleStackCurve(stackMallCurve, hour) * 2.0, true
-	}
 	if strings.HasPrefix(matName, "Stack_Void_Portal") {
 		return sampleStackCurve(stackVoidCurve, hour) * 0.62, true
-	}
-	if strings.HasPrefix(matName, "Stack_Light_Warm") {
-		return sampleStackCurve(stackGardenCurve, hour) * 3.2, true
 	}
 	if matName == "Stack_Ceiling_Slab" {
 		// Passive matte ceiling slab; continuous daylight/twilight sky-bounce is evaluated analytically in WGSL.
 		return 0, true
 	}
-	if strings.HasPrefix(matName, "CeilingLight_Daylight_G") {
-		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "CeilingLight_Daylight_G")); ok {
-			rank := float64((g*19+7)%32) / 32.0
-			bright := 0.70 + 0.60*(float64((g*13+3)%32)/31.0)
-			occ := sampleStackCurve(stackApartmentCurve, hour)
-			if occ <= 0.001 {
-				return 0, true
-			}
-			return atmoSmoothstep(rank-0.015, rank+0.015, occ) * 2.5 * bright, true
+	info, ok := classifyEmissiveMaterial(matName)
+	if !ok {
+		return 0, false
+	}
+	if info.group >= 0 {
+		g := info.group
+		isWarm := info.temp == "warm"
+		var rank, bright float64
+		if isWarm {
+			rank = float64((g*23+11)%32) / 32.0
+			bright = 0.70 + 0.60*(float64((g*17+5)%32)/31.0)
+		} else {
+			rank = float64((g*19+7)%32) / 32.0
+			bright = 0.72 + 0.56*(float64((g*13+3)%32)/31.0)
 		}
-	}
-	if strings.HasPrefix(matName, "CeilingLight_Warm_G") {
-		if g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "CeilingLight_Warm_G")); ok {
-			rank := float64((g*23+11)%32) / 32.0
-			bright := 0.70 + 0.60*(float64((g*17+5)%32)/31.0)
-			occ := sampleStackCurve(stackApartmentCurve, hour)
-			if occ <= 0.001 {
-				return 0, true
-			}
-			return atmoSmoothstep(rank-0.015, rank+0.015, occ) * 2.7 * bright, true
+		curve := stackApartmentCurve
+		if info.schedule == "office" {
+			curve = stackOfficeCurve
 		}
+		occ := sampleStackCurve(curve, hour)
+		if occ <= 0.001 {
+			return 0, true
+		}
+		return atmoSmoothstep(rank-0.015, rank+0.015, occ) * info.peak * bright, true
 	}
-	if strings.HasPrefix(matName, "PodiumCeilingLight_") {
-		return sampleStackCurve(stackMallCurve, hour) * 2.2, true
+	if info.schedule == "mall" {
+		return sampleStackCurve(stackMallCurve, hour) * info.peak, true
 	}
-	return 0, false
+	return sampleStackCurve(stackGardenCurve, hour) * info.peak, true
 }
 
 const (
@@ -279,35 +390,33 @@ func (s *stackLightSystem) ActiveCount() int {
 }
 
 func stackCircuitColor(matName string, fallback math3d.Vec3) (math3d.Vec3, uint8) {
-	if strings.HasPrefix(matName, "Stack_Light_Daylight_G") {
-		g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Daylight_G"))
-		if !ok {
-			g = 0
+	if info, ok := classifyEmissiveMaterial(matName); ok {
+		var kind uint8 = stackKindMall
+		switch info.schedule {
+		case "office":
+			kind = stackKindOffice
+		case "apartment":
+			kind = stackKindApartment
+		case "garden":
+			kind = stackKindGarden
 		}
-		t := float32((g*11+5)%16) / 15.0
-		return math3d.Vec3{
-			X: 0.96 - 0.07*t,
-			Y: 0.97 - 0.01*t,
-			Z: 1.00,
-		}, stackKindOffice
-	}
-	if strings.HasPrefix(matName, "Stack_Light_Warm_G") {
-		g, ok := parseTrailingGroupDigits(strings.TrimPrefix(matName, "Stack_Light_Warm_G"))
-		if !ok {
-			g = 0
+		if info.group >= 0 {
+			g := info.group
+			if info.temp == "warm" {
+				t := float32((g*13+7)%16) / 15.0
+				return math3d.Vec3{X: 1.00, Y: 0.78 + 0.09*t, Z: 0.56 + 0.12*t}, kind
+			}
+			t := float32((g*11+5)%16) / 15.0
+			return math3d.Vec3{X: 0.96 - 0.07*t, Y: 0.97 - 0.01*t, Z: 1.00}, kind
 		}
-		t := float32((g*13+7)%16) / 15.0
-		return math3d.Vec3{
-			X: 1.00,
-			Y: 0.78 + 0.09*t,
-			Z: 0.56 + 0.12*t,
-		}, stackKindApartment
-	}
-	if strings.HasPrefix(matName, "Stack_Mall_Glow") {
-		return math3d.Vec3{X: 1.00, Y: 0.84, Z: 0.64}, stackKindMall
-	}
-	if strings.HasPrefix(matName, "Stack_Light_Warm") {
-		return math3d.Vec3{X: 1.00, Y: 0.80, Z: 0.58}, stackKindGarden
+		if info.isPodium && info.temp == "daylight" {
+			return math3d.Vec3{X: 1.00, Y: 0.84, Z: 0.64}, kind
+		}
+		maxC := max(info.color.X, max(info.color.Y, info.color.Z))
+		if maxC > 1e-4 {
+			return info.color.Scale(1.0 / maxC), kind
+		}
+		return math3d.Vec3{X: 1.00, Y: 0.80, Z: 0.58}, kind
 	}
 	maxC := max(fallback.X, max(fallback.Y, fallback.Z))
 	if maxC > 1e-4 {
@@ -321,8 +430,13 @@ func (s *stackLightSystem) BuildFromScene(sc *streetScene) {
 		return
 	}
 	towerEnd := sc.TowerInstEnd
-	if towerEnd <= sc.TowerInstStart || towerEnd > len(sc.Instances) {
+	if towerEnd == 0 && sc.HighriseInstStart > sc.TowerInstStart {
+		towerEnd = sc.HighriseInstStart
+	} else if towerEnd == 0 && sc.HighriseInstEnd == 0 {
 		towerEnd = len(sc.Instances)
+	}
+	if towerEnd <= sc.TowerInstStart || towerEnd > len(sc.Instances) {
+		return
 	}
 	towerInsts := sc.Instances[sc.TowerInstStart:towerEnd]
 	if len(towerInsts) == 0 {
@@ -426,9 +540,12 @@ func (s *stackLightSystem) BuildFromScene(sc *streetScene) {
 			matName := mat.Name
 			nl := strings.ToLower(matName)
 
-			isLightGeom := matName != "Stack_Ceiling_Slab" && (isStackGroupedLight(matName) ||
-				(!strings.Contains(nl, "window") && !strings.Contains(nl, "glass") &&
-					(mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0)))
+			// Only Baked interior emitters feed The Stack's pre-grouped interior room/mall slab grid;
+			// Emissive_Realtime_* fixtures (e.g. sky-garden streetlamps) are routed to real 3D point lights.
+			isLightGeom := matName != "Stack_Ceiling_Slab" && !isRealtimeEmissiveMaterial(matName) &&
+				(isBakedEmissiveMaterial(matName) ||
+					(!strings.Contains(nl, "window") && !strings.Contains(nl, "glass") &&
+						(mat.PBR.Emissive.LenSq() > 0.02 || mat.EmissiveTexIdx >= 0)))
 
 			isFoliageOrProp := strings.Contains(nl, "foliage") || strings.Contains(nl, "leaf") ||
 				strings.Contains(nl, "tree") || strings.Contains(nl, "shrub") ||
@@ -1186,7 +1303,7 @@ fn eval_stack_lights(
 				let decay_k = select(0.10, 0.012, is_void);
 				let phys_atten = 1.0 / (1.0 + decay_k * d3_sq);
 				let atten = slab_mask * horiz_win * phys_atten;
-				let vis = eval_voxel_visibility(world_pos, Lgt.pos_rad.xyz, length(Lgt.pos_rad.xyz - world_pos));
+				let vis = eval_voxel_visibility(world_pos, n, Lgt.pos_rad.xyz, length(Lgt.pos_rad.xyz - world_pos));
 
 				let wrap_w = select(select(0.38, 0.54, kind >= 2.5), 0.65, is_void);
 				let ndotl_wrap = clamp((dot(n, l_dir) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0);
@@ -1920,11 +2037,12 @@ fn eval_street_lights(
 	damp: f32,
 	dist: f32,
 ) -> vec3<f32> {
-	if (dist > 114.0 || abs(world_pos.x) > 105.0 || !street_in_bounds(world_pos)) {
+	if (dist > 114.0 || !street_in_bounds(world_pos)) {
 		return vec3<f32>(0.0, 0.0, 0.0);
 	}
 
-	let n = normalize(eff_normal);
+	let n_raw = normalize(eff_normal);
+	let n = select(-n_raw, n_raw, dot(n_raw, view_dir) >= 0.0);
 	let near_fade = 1.0 - smoothstep(68.0, 114.0, dist);
 	let do_diff = near_fade > 0.002;
 	// Real 3D SSR covers 0..340m reflections; limit point-emitter specular glints to near-camera (<56m) to avoid long loops.
@@ -2007,7 +2125,7 @@ fn eval_street_lights(
 
 				let atten_diff = win * phys * dir_mask;
 				if (atten_diff > 0.0004 && (ndotl_w > 0.001 || is_shop)) {
-					let vis = eval_voxel_visibility(world_pos, Lgt.pos_rad.xyz, d);
+					let vis = eval_voxel_visibility(world_pos, n, Lgt.pos_rad.xyz, d);
 					let h_vec = normalize(view_dir + l_dir);
 					let ndoth = max(dot(n, h_vec), 0.0);
 					let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
@@ -2100,8 +2218,8 @@ const (
 	houseRoomTexW = 64
 	houseRoomTexH = 128
 
-	// HighriseLightUniformSize = inv_t1 (64) + inv_t2 (64) + podium_glow (16) + slots (16) = 160 bytes.
-	HighriseLightUniformSize = 160
+	// HighriseLightUniformSize = inv_t1 (64) + inv_t2 (64) + podium_glow (16) + sky_garden_glow (16) + slots (16) = 176 bytes.
+	HighriseLightUniformSize = 176
 )
 
 type houseRoomCell struct {
@@ -2111,17 +2229,20 @@ type houseRoomCell struct {
 }
 
 type highriseLightSystem struct {
-	buf          *gpu.Buffer
-	tex          *gpu.Texture
-	texData      []byte
-	raw          [HighriseLightUniformSize]byte
-	invT1        math3d.Mat4
-	invT2        math3d.Mat4
-	interiorSlot float32
-	concreteSlot float32
-	spandrelSlot float32
-	enabled      bool
-	rooms        []houseRoomCell
+	buf               *gpu.Buffer
+	tex               *gpu.Texture
+	texData           []byte
+	raw               [HighriseLightUniformSize]byte
+	invT1             math3d.Mat4
+	invT2             math3d.Mat4
+	interiorSlot      float32
+	concreteSlot      float32
+	spandrelSlot      float32
+	enabled           bool
+	hasRealtimeArcade bool
+	podiumMats        []string
+	skyGardenMats     []string
+	rooms             []houseRoomCell
 }
 
 func NewHighriseLightSystem(cx *core.Scope, dev *gpu.Device) (*highriseLightSystem, error) {
@@ -2161,7 +2282,7 @@ func NewHighriseLightSystem(cx *core.Scope, dev *gpu.Device) (*highriseLightSyst
 	return sys, nil
 }
 
-func (s *highriseLightSystem) Buffer() *gpu.Buffer  { return s.buf }
+func (s *highriseLightSystem) Buffer() *gpu.Buffer   { return s.buf }
 func (s *highriseLightSystem) Texture() *gpu.Texture { return s.tex }
 
 func housePointToRoomCell(x, y, z float32, windowsLong int, openHalfW, halfW, endCorrX float32, maxGlazedFloor, rowOffset int) (int, int, bool) {
@@ -2214,10 +2335,10 @@ func (s *highriseLightSystem) BuildFromScene(sc *streetScene) {
 		return
 	}
 	const (
-		spineX            = 76.0/2.0 + 42.0/2.0
-		secondRadius      = 84.0/2.0 + 42.0/2.0
-		secondOutwardRad  = 30.0 * math.Pi / 180.0
-		secondRotYRad     = 210.0 * math.Pi / 180.0
+		spineX           = 76.0/2.0 + 42.0/2.0
+		secondRadius     = 84.0/2.0 + 42.0/2.0
+		secondOutwardRad = 30.0 * math.Pi / 180.0
+		secondRotYRad    = 210.0 * math.Pi / 180.0
 	)
 	secondCenterX := float32(spineX + secondRadius*math.Cos(secondOutwardRad))
 	secondCenterZ := float32(-(secondRadius * math.Sin(secondOutwardRad)))
@@ -2239,7 +2360,12 @@ func (s *highriseLightSystem) BuildFromScene(sc *streetScene) {
 		row   int
 	}
 	seen := make(map[cellKey]struct{}, 512)
+	seenPodium := make(map[string]struct{}, 4)
+	seenSkyGarden := make(map[string]struct{}, 4)
 	s.rooms = s.rooms[:0]
+	s.podiumMats = s.podiumMats[:0]
+	s.skyGardenMats = s.skyGardenMats[:0]
+	s.hasRealtimeArcade = false
 	s.interiorSlot = -1
 	s.concreteSlot = -1
 	s.spandrelSlot = -1
@@ -2265,12 +2391,34 @@ func (s *highriseLightSystem) BuildFromScene(sc *streetScene) {
 			case "Spandrel":
 				s.spandrelSlot = slot
 			}
-			if !strings.HasPrefix(mat.Name, "CeilingLight_Daylight_G") && !strings.HasPrefix(mat.Name, "CeilingLight_Warm_G") {
+			info, ok := classifyEmissiveMaterial(mat.Name)
+			if !ok {
 				continue
 			}
-			baseCol := mat.PBR.Emissive
-			if baseCol.LenSq() < 1e-5 {
-				baseCol = mat.PBR.BaseColor
+			if info.mode == "realtime" {
+				if info.isArcade {
+					s.hasRealtimeArcade = true
+				}
+				// Emissive_Realtime_* fixtures spawn real 3D point lights in streetLightSystem.
+				continue
+			}
+			if info.isPodium {
+				if _, exists := seenPodium[mat.Name]; !exists {
+					seenPodium[mat.Name] = struct{}{}
+					s.podiumMats = append(s.podiumMats, mat.Name)
+				}
+				continue
+			}
+			if info.group < 0 {
+				if _, exists := seenSkyGarden[mat.Name]; !exists {
+					seenSkyGarden[mat.Name] = struct{}{}
+					s.skyGardenMats = append(s.skyGardenMats, mat.Name)
+				}
+				continue
+			}
+			baseCol := info.color
+			if mat.PBR.Emissive.LenSq() > 1e-5 {
+				baseCol = mat.PBR.Emissive
 			}
 			pos := p.Mesh.Positions
 			for _, v := range pos {
@@ -2351,7 +2499,15 @@ func (s *highriseLightSystem) Update(dev *gpu.Device, hour float64, atmo Atmosph
 		putF32(i*4, s.invT1[i])
 		putF32(64+i*4, s.invT2[i])
 	}
-	podiumInten, _ := stackLampIntensity("PodiumCeilingLight_Warm_Web", hour, sunUpFactor)
+	var podiumInten float64
+	for _, mName := range s.podiumMats {
+		if v, ok := stackLampIntensity(mName, hour, sunUpFactor); ok && v > podiumInten {
+			podiumInten = v
+		}
+	}
+	if len(s.podiumMats) == 0 {
+		podiumInten, _ = stackLampIntensity("Emissive_Baked_Warm_Podium", hour, sunUpFactor)
+	}
 	var pgR, pgG, pgB float32
 	if s.enabled && podiumInten > 0.04 {
 		ps := float32(min(1.05, (podiumInten/2.2)*0.88))
@@ -2365,10 +2521,33 @@ func (s *highriseLightSystem) Update(dev *gpu.Device, hour float64, atmo Atmosph
 	} else {
 		putF32(140, 0.0)
 	}
-	putF32(144, s.interiorSlot)
-	putF32(148, s.concreteSlot)
-	putF32(152, s.spandrelSlot)
+
+	var skyGardenInten float64
+	for _, mName := range s.skyGardenMats {
+		if v, ok := stackLampIntensity(mName, hour, sunUpFactor); ok && v > skyGardenInten {
+			skyGardenInten = v
+		}
+	}
+	var sgR, sgG, sgB float32
+	if s.enabled && skyGardenInten > 0.04 {
+		gs := float32(min(1.05, (skyGardenInten/3.2)*0.92))
+		sgR, sgG, sgB = 1.0*gs, 0.88*gs, 0.72*gs
+	}
+	putF32(144, sgR)
+	putF32(148, sgG)
+	putF32(152, sgB)
 	putF32(156, 0.0)
+
+	arcadeBounceScale := float32(1.0)
+	if s.hasRealtimeArcade {
+		// Real 3D point lights (Emissive_Realtime_*_Arcade) illuminate the arcade directly;
+		// keep only a subtle indirect soffit bounce in the pre-baked term.
+		arcadeBounceScale = 0.24
+	}
+	putF32(160, s.interiorSlot)
+	putF32(164, s.concreteSlot)
+	putF32(168, s.spandrelSlot)
+	putF32(172, arcadeBounceScale)
 	dev.WriteBuffer(s.buf, 0, s.raw[:])
 }
 
@@ -2377,6 +2556,7 @@ struct HighriseLightUniform {
 	inv_t1: mat4x4<f32>,
 	inv_t2: mat4x4<f32>,
 	podium_glow: vec4<f32>,
+	sky_garden_glow: vec4<f32>,
 	slots: vec4<f32>,
 }
 
@@ -2487,30 +2667,46 @@ fn eval_highrise_lights(
 		return base_color * tower_light * 1.15;
 	}
 
-	let is_horiz_surf = abs(facing_n.y) > 0.5;
-	let is_soffit = facing_n.y < -0.2;
-	let in_pilotis = lp_raw1.y >= 0.1 && lp_raw1.y < 7.8;
-	let pilotis_grad = mix(0.28, 0.82, smoothstep(0.5, 7.6, lp_raw1.y));
-	let in_mall = lp_raw1.y >= 7.8 && lp_raw1.y <= 25.55;
+	let floor_keep_dark = 1.0 - smoothstep(0.35, 0.75, facing_n.y);
+	let mall_surf_mult = mix(0.18, 1.0, smoothstep(0.25, 0.65, abs(facing_n.y)));
+
+	let pilotis_env = smoothstep(0.0, 0.25, lp_raw1.y) * (1.0 - smoothstep(7.72, 7.92, lp_raw1.y));
+	let pilotis_factor = pilotis_env * mix(0.30, 0.88, smoothstep(0.4, 7.6, lp_raw1.y));
+
+	let mall_env = smoothstep(7.78, 7.98, lp_raw1.y) * (1.0 - smoothstep(25.20, 25.82, lp_raw1.y));
 	let mall_floor_frac = fract(max(lp_raw1.y - 8.0, 0.0) / 6.0);
-	let mall_surf_mult = select(0.16, 1.0, is_horiz_surf);
-	let mall_top_fade = 1.0 - smoothstep(24.9, 25.55, lp_raw1.y);
-	let mall_grad = mix(0.48, 0.92, mall_floor_frac) * mall_surf_mult * mall_top_fade;
-	let in_t1_base = abs(lp_raw1.x) < 38.2 && abs(lp_raw1.z) < 20.2;
-	let in_t2_base = abs(lp_raw2.x) < 42.2 && abs(lp_raw2.z) < 20.2;
-	let in_arcade = lp_raw1.y >= 26.4 && lp_raw1.y <= 37.9 && (in_t1_base || in_t2_base);
-	let arcade_grad = mix(0.32, 0.92, smoothstep(26.5, 36.5, lp_raw1.y));
+	let mall_factor = mall_env * mix(0.58, 1.05, mall_floor_frac) * mall_surf_mult;
+
+	// Smooth interior reveal mask: strictly 0.0 on the outer tower/arcade skin (|x|=38/42, |z|=20)
+	// so outer Spandrel & Concrete stay continuous dark stone across y=38m with zero horizontal jump,
+	// while fading smoothly inward across the 3.6m arch depth.
+	let t1_reveal = (1.0 - smoothstep(37.10, 37.96, abs(lp_raw1.x))) * (1.0 - smoothstep(19.10, 19.96, abs(lp_raw1.z)));
+	let t2_reveal = (1.0 - smoothstep(41.10, 41.96, abs(lp_raw2.x))) * (1.0 - smoothstep(19.10, 19.96, abs(lp_raw2.z)));
+	let arcade_reveal = max(t1_reveal, t2_reveal);
+	let arcade_y_env = smoothstep(25.85, 26.25, lp_raw1.y) * (1.0 - smoothstep(37.45, 37.96, lp_raw1.y));
+	let arcade_grad = mix(0.28, 0.88, smoothstep(26.2, 36.6, lp_raw1.y));
 
 	if (is_spandrel) {
-		if (in_arcade && is_soffit) {
-			return base_color * house_lights.podium_glow.rgb * (arcade_grad * 0.85);
+		if (arcade_reveal > 0.001 && arcade_y_env > 0.001) {
+			let soffit_w = smoothstep(0.02, -0.55, facing_n.y);
+			let pier_wash = mix(0.14, 0.44, smoothstep(26.0, 35.5, lp_raw1.y));
+			let arch_factor = arcade_reveal * arcade_y_env * floor_keep_dark * mix(pier_wash, arcade_grad * 0.88, soffit_w) * house_lights.slots.w;
+			return base_color * house_lights.podium_glow.rgb * arch_factor;
 		}
 		return vec3<f32>(0.0);
 	}
 
-	let podium_factor = select(select(select(0.0, arcade_grad, in_arcade), pilotis_grad, in_pilotis), mall_grad, in_mall);
+	let f_t1 = floor((lp1.y - 34.0) / 4.0);
+	let f_t2 = floor((lp2.y - 34.0) / 4.0);
+	let in_t1_refuge = abs(lp1.x) < 38.0 && abs(lp1.z) < 20.0 && (f_t1 == 19.0 || f_t1 == 20.0);
+	let in_t2_refuge = abs(lp2.x) < 42.0 && abs(lp2.z) < 20.0 && (f_t2 == 19.0 || f_t2 == 20.0 || f_t2 == 38.0 || f_t2 == 39.0);
+	let sky_garden_surf = select(0.45, 0.95, abs(facing_n.y) > 0.5);
+	let sky_garden_light = select(vec3<f32>(0.0), house_lights.sky_garden_glow.rgb * sky_garden_surf, in_t1_refuge || in_t2_refuge);
+
+	let arcade_concrete_factor = arcade_reveal * arcade_y_env * floor_keep_dark * arcade_grad * house_lights.slots.w;
+	let podium_factor = pilotis_factor * house_lights.slots.w + mall_factor + arcade_concrete_factor;
 	let podium_light = house_lights.podium_glow.rgb * podium_factor;
-	return base_color * (tower_light * 1.65 + podium_light);
+	return base_color * (tower_light * 1.65 + podium_light + sky_garden_light);
 }
 `
 
@@ -2520,19 +2716,19 @@ func HighriseLightWGSLAt(group, texBinding, bufBinding uint32) string {
 }
 
 const (
-	voxelMinX = -340.0
+	voxelMinX = -460.0
 	voxelMaxX = 140.0
 	voxelMinY = -4.0
 	voxelMaxY = 284.0
 	voxelMinZ = -120.0
 	voxelMaxZ = 480.0
 
-	voxelNX            = 480
+	voxelNX            = 600
 	voxelNY            = 288
 	voxelNZ            = 600
 	voxelWordsY        = voxelNY / 32 // 9 u32s per (x,z) column
 	voxelWordN         = voxelNX * voxelNZ * voxelWordsY
-	VoxelOccBufferSize = voxelWordN * 4 // 10,368,000 bytes (~10.4 MB)
+	VoxelOccBufferSize = voxelWordN * 4 // 12,960,000 bytes (~12.4 MB)
 )
 
 type voxelOccSystem struct {
@@ -2575,7 +2771,10 @@ func isVoxelOccluderMaterial(mat streetMaterial) bool {
 		strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") ||
 		strings.Contains(nl, "lamp") || strings.Contains(nl, "light") ||
 		strings.Contains(nl, "window") || strings.Contains(nl, "stack_light") ||
-		strings.Contains(nl, "stack_mall_glow") {
+		strings.Contains(nl, "stack_mall_glow") || strings.HasPrefix(nl, "emissive_") ||
+		strings.Contains(nl, "louvre") || strings.Contains(nl, "mullion") ||
+		strings.Contains(nl, "railing") || strings.Contains(nl, "handrail") ||
+		strings.Contains(nl, "pole") || strings.Contains(nl, "trunk") {
 		return false
 	}
 	return true
@@ -2673,6 +2872,11 @@ func (s *voxelOccSystem) BuildFromScene(dev *gpu.Device, sc *streetScene) {
 							tmaxZ < voxelMinZ || tminZ >= voxelMaxZ {
 							continue
 						}
+						// Thin vertical poles, lamp posts, and railings (<0.32m in both X and Z) must not stamp
+						// 1m x 1m solid occlusion pillars underneath streetlamps; real walls/piers span >=0.5m along X or Z.
+						if (tmaxX-tminX) < 0.32 && (tmaxZ-tminZ) < 0.32 {
+							continue
+						}
 
 						span := max(tmaxX-tminX, max(tmaxY-tminY, tmaxZ-tminZ))
 						if span <= 1.25 {
@@ -2715,10 +2919,10 @@ func (s *voxelOccSystem) BuildFromScene(dev *gpu.Device, sc *streetScene) {
 
 const voxelOccFunctionsWGSL = `
 fn voxel_is_solid(p: vec3<f32>) -> bool {
-	if (p.x < -340.0 || p.x >= 140.0 || p.y < -4.0 || p.y >= 284.0 || p.z < -120.0 || p.z >= 480.0) {
+	if (p.x < -460.0 || p.x >= 140.0 || p.y < -4.0 || p.y >= 284.0 || p.z < -120.0 || p.z >= 480.0) {
 		return false;
 	}
-	let ix = min(u32(p.x + 340.0), 479u);
+	let ix = min(u32(p.x + 460.0), 599u);
 	let iy = min(u32(p.y + 4.0), 287u);
 	let iz = min(u32(p.z + 120.0), 599u);
 	let word_idx = (ix * 600u + iz) * 9u + (iy >> 5u);
@@ -2726,13 +2930,21 @@ fn voxel_is_solid(p: vec3<f32>) -> bool {
 	return (voxel_occ[word_idx] & bit) != 0u;
 }
 
-fn eval_voxel_visibility(world_pos: vec3<f32>, light_pos: vec3<f32>, dist_to_light: f32) -> f32 {
-	if (dist_to_light <= 2.4) {
+fn eval_voxel_visibility(world_pos: vec3<f32>, surface_n: vec3<f32>, light_pos: vec3<f32>, dist_to_light: f32) -> f32 {
+	if (dist_to_light <= 2.6) {
 		return 1.0;
 	}
-	let dir = (light_pos - world_pos) / dist_to_light;
-	let t0 = 1.25;
-	let t1 = dist_to_light - 1.05;
+	// Offset ray start along the camera-facing surface normal so horizontal floors, planter curbs,
+	// and curved arch vaults never graze their own 1m staircase voxels.
+	let start_pos = world_pos + surface_n * min(1.08, dist_to_light * 0.32);
+	let seg = light_pos - start_pos;
+	let seg_len = length(seg);
+	if (seg_len <= 2.2) {
+		return 1.0;
+	}
+	let dir = seg / seg_len;
+	let t0 = 0.90;
+	let t1 = seg_len - 1.65;
 	if (t1 <= t0) {
 		return 1.0;
 	}
@@ -2742,7 +2954,7 @@ fn eval_voxel_visibility(world_pos: vec3<f32>, light_pos: vec3<f32>, dist_to_lig
 	let inv_steps = 1.0 / f32(steps);
 	for (var i: u32 = 0u; i < steps; i = i + 1u) {
 		let t = t0 + span * ((f32(i) + 0.5) * inv_steps);
-		if (voxel_is_solid(world_pos + dir * t)) {
+		if (voxel_is_solid(start_pos + dir * t)) {
 			hits = hits + 1u;
 			if (hits >= 2u) {
 				return 0.08;

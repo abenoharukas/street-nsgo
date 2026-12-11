@@ -27,12 +27,23 @@ import (
 )
 
 const (
-	defaultGLBPath          = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
-	defaultStreamScriptPath = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
-	defaultTowerGLBPath     = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
-	defaultHighriseGLBPath  = "/Users/raku/repos/blender-works/works/highrise_house/out/highrise_house.glb"
-	defaultSceneJSONPath    = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
+	defaultGLBPath             = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
+	defaultStreamScriptPath    = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
+	defaultTowerGLBPath        = "/Users/raku/repos/blender-works/model_viewer/assets/the_stack.optimized.glb"
+	fallbackTowerGLBPath       = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
+	defaultHighriseGLBPath     = "/Users/raku/repos/blender-works/model_viewer/assets/highrise_house.optimized.glb"
+	fallbackHighriseGLBPath    = "/Users/raku/repos/blender-works/works/highrise_house/out/highrise_house.glb"
+	defaultSceneJSONPath       = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
 )
+
+func resolveModelGLBPath(primary, fallback string) string {
+	if primary != "" {
+		if _, err := os.Stat(primary); err == nil {
+			return primary
+		}
+	}
+	return fallback
+}
 
 // SceneConfig mirrors streets/native/playground-scene.json.
 type SceneConfig struct {
@@ -108,16 +119,17 @@ type streetInstance struct {
 }
 
 type streetScene struct {
-	Config         SceneConfig
-	Images         []image.Image
-	ImageIsLinear  []bool
-	Materials      []streetMaterial
-	Meshes         []streetMesh
-	Instances      []streetInstance
+	Config            SceneConfig
+	Images            []image.Image
+	ImageIsLinear     []bool
+	Materials         []streetMaterial
+	Meshes            []streetMesh
+	Instances         []streetInstance
 	TowerMatStart     int
 	TowerMeshStart    int
 	TowerInstStart    int
 	TowerInstEnd      int
+	HighriseMatStart  int
 	HighriseInstStart int
 	HighriseInstEnd   int
 	HighriseWorld     math3d.Mat4
@@ -195,6 +207,9 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 	)
 
 	if towerGLBPath != "" {
+		if towerGLBPath == defaultTowerGLBPath {
+			towerGLBPath = resolveModelGLBPath(defaultTowerGLBPath, fallbackTowerGLBPath)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -210,7 +225,8 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 		}()
 	}
 
-	if _, err := os.Stat(defaultHighriseGLBPath); err == nil {
+	highriseGLBPath := resolveModelGLBPath(defaultHighriseGLBPath, fallbackHighriseGLBPath)
+	if _, err := os.Stat(highriseGLBPath); err == nil {
 		hasHighrise = true
 		hPos := math3d.Vec3{X: -264.3, Y: 0.14, Z: -1.5}
 		hRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, float32(math.Pi))
@@ -219,7 +235,7 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 		go func() {
 			defer wg.Done()
 			sc := &streetScene{}
-			if err := appendGLB(sc, defaultHighriseGLBPath, houseWorld); err != nil {
+			if err := appendGLB(sc, highriseGLBPath, houseWorld); err != nil {
 				highriseErr = fmt.Errorf("highrise glb: %w", err)
 				return
 			}
@@ -229,7 +245,7 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 	}
 
 	out := &streetScene{Config: cfg}
-	cachePath := streetStreamCachePath()
+	cachePath := streetStreamCachePath(hasHighrise)
 	usedCache := false
 	if cachePath != "" && isStreamCacheFresh(cachePath, scriptPath, jsonPath) {
 		if f, err := os.Open(cachePath); err == nil {
@@ -244,7 +260,11 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 	}
 
 	if !usedCache {
-		cmd := exec.Command("node", scriptPath)
+		args := []string{scriptPath}
+		if hasHighrise {
+			args = append(args, "--hide-plots", "1")
+		}
+		cmd := exec.Command("node", args...)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			wg.Wait()
@@ -311,6 +331,7 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 	}
 	out.TowerInstEnd = len(out.Instances)
 
+	out.HighriseMatStart = len(out.Materials)
 	out.HighriseInstStart = len(out.Instances)
 	if hasHighrise && highriseSc != nil {
 		out.HighriseWorld = houseWorld
@@ -322,12 +343,16 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 	return out, nil
 }
 
-func streetStreamCachePath() string {
+func streetStreamCachePath(hasHighrise bool) string {
 	dir, err := os.UserCacheDir()
 	if err != nil || dir == "" {
 		return ""
 	}
-	return filepath.Join(dir, "street-nsgo", "street_stream_v1.nstr")
+	name := "street_stream_v1.nstr"
+	if hasHighrise {
+		name = "street_stream_hr_v1.nstr"
+	}
+	return filepath.Join(dir, "street-nsgo", name)
 }
 
 func isStreamCacheFresh(cachePath, scriptPath, jsonPath string) bool {
@@ -411,8 +436,21 @@ func deZFightHighriseScene(sc *streetScene) {
 	if sc == nil {
 		return
 	}
+	meshWorld := make([]math3d.Mat4, len(sc.Meshes))
+	hasMeshWorld := make([]bool, len(sc.Meshes))
+	for _, inst := range sc.Instances {
+		if inst.MeshID >= 0 && inst.MeshID < len(sc.Meshes) && !hasMeshWorld[inst.MeshID] {
+			meshWorld[inst.MeshID] = inst.World
+			hasMeshWorld[inst.MeshID] = true
+		}
+	}
 	for mi := range sc.Meshes {
 		sm := &sc.Meshes[mi]
+		world := math3d.Mat4Identity()
+		if hasMeshWorld[mi] {
+			world = meshWorld[mi]
+		}
+		invWorld, hasInv := world.Inverse()
 		for pi := range sm.Primitives {
 			p := &sm.Primitives[pi]
 			if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
@@ -424,58 +462,74 @@ func deZFightHighriseScene(sc *streetScene) {
 				continue
 			}
 			switch matName {
-			case "LouvreMetal":
-				// Lift podium mullions/railings +8mm off coplanar Concrete floor slabs (y=8,14,20,26).
-				for i := range pos {
-					pos[i].Y += 0.008
-				}
-			case "Spandrel":
-				// Offset Spandrel slightly (+4mm) where it meets Concrete floor slabs at y=26 and y=38.
-				for i := range pos {
-					if math.Abs(float64(pos[i].Y-26.0)) < 0.02 || math.Abs(float64(pos[i].Y-38.0)) < 0.02 {
-						pos[i].Y += 0.004
-					}
-				}
 			case "PodiumDiamondWhite":
-				// Separate crossing '/' and '\' diagonal beams by 8mm along their face normal
-				// so beam intersections never Z-fight at grazing or far distances.
+				// Separate crossing '/' and '\' diagonal beams by 12mm in true world meters
+				// (transforming through inst.World so KHR_mesh_quantization node scales remain exact)
+				// and disable double-sided rendering on this closed 3D beam mesh.
+				sc.Materials[p.MaterialID].DoubleSide = false
 				idx := p.Mesh.Indices
-				if len(idx) == 0 {
-					for t := 0; t+2 < len(pos); t += 3 {
-						v0, v1, v2 := pos[t], pos[t+1], pos[t+2]
-						e1 := v1.Sub(v0)
-						e2 := v2.Sub(v0)
-						fn := e1.Cross(e2)
-						if fn.LenSq() < 1e-8 {
-							continue
-						}
-						fn = fn.Norm()
-						edge := e1
-						if e2.LenSq() > edge.LenSq() {
-							edge = e2
-						}
-						lean := edge.Y * (edge.X + edge.Z)
-						bias := float32(0.004)
-						if lean < 0 {
-							bias = -0.004
-						}
-						off := fn.Scale(bias)
-						pos[t] = v0.Add(off)
-						pos[t+1] = v1.Add(off)
-						pos[t+2] = v2.Add(off)
+				if len(idx) > 0 {
+					triCount := len(idx) / 3
+					newPos := make([]math3d.Vec3, triCount*3)
+					var newNrm []math3d.Vec3
+					if len(p.Mesh.Normals) > 0 {
+						newNrm = make([]math3d.Vec3, triCount*3)
 					}
-				} else {
-					nrm := p.Mesh.Normals
-					for i := range pos {
-						if i < len(nrm) && nrm[i].LenSq() > 1e-6 {
-							n := nrm[i].Norm()
-							bias := float32(0.004)
-							if n.Y < 0 {
-								bias = -0.004
+					var newUV []math3d.Vec2
+					if len(p.Mesh.UVs) > 0 {
+						newUV = make([]math3d.Vec2, triCount*3)
+					}
+					for t := range triCount {
+						for k := range 3 {
+							vi := int(idx[t*3+k])
+							if vi < len(pos) {
+								newPos[t*3+k] = pos[vi]
 							}
-							pos[i] = pos[i].Add(n.Scale(bias))
+							if newNrm != nil && vi < len(p.Mesh.Normals) {
+								newNrm[t*3+k] = p.Mesh.Normals[vi]
+							}
+							if newUV != nil && vi < len(p.Mesh.UVs) {
+								newUV[t*3+k] = p.Mesh.UVs[vi]
+							}
 						}
 					}
+					p.Mesh.Positions = newPos
+					p.Mesh.Normals = newNrm
+					p.Mesh.UVs = newUV
+					p.Mesh.Indices = nil
+					pos = newPos
+				}
+				if !hasInv {
+					continue
+				}
+				for t := 0; t+2 < len(pos); t += 3 {
+					w0 := world.TransformPoint(pos[t])
+					w1 := world.TransformPoint(pos[t+1])
+					w2 := world.TransformPoint(pos[t+2])
+					e1 := w1.Sub(w0)
+					e2 := w2.Sub(w0)
+					e3 := w2.Sub(w1)
+					fn := e1.Cross(e2)
+					if fn.LenSq() < 1e-10 {
+						continue
+					}
+					fn = fn.Norm()
+					edge := e1
+					if e2.LenSq() > edge.LenSq() {
+						edge = e2
+					}
+					if e3.LenSq() > edge.LenSq() {
+						edge = e3
+					}
+					lean := edge.Y * (edge.X*1.37 + edge.Z*0.73)
+					bias := float32(0.006)
+					if lean < 0 {
+						bias = -0.006
+					}
+					off := fn.Scale(bias)
+					pos[t] = invWorld.TransformPoint(w0.Add(off))
+					pos[t+1] = invWorld.TransformPoint(w1.Add(off))
+					pos[t+2] = invWorld.TransformPoint(w2.Add(off))
 				}
 			}
 		}
@@ -497,6 +551,7 @@ func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
 	}
 	out.TowerInstEnd = len(out.Instances)
 
+	out.HighriseMatStart = len(out.Materials)
 	out.HighriseInstStart = len(out.Instances)
 	if _, err := os.Stat(defaultHighriseGLBPath); err == nil {
 		// Default secondary plot placement matching Web/Cycles (`house@A2` at (-264.3, 0.14, -1.5), yaw = Pi).
@@ -504,9 +559,12 @@ func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
 		hRot := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, float32(math.Pi))
 		houseWorld := math3d.TRS(hPos, hRot, math3d.Vec3{X: 1, Y: 1, Z: 1})
 		out.HighriseWorld = houseWorld
-		if err := appendGLB(out, defaultHighriseGLBPath, houseWorld); err != nil {
+		sc := &streetScene{}
+		if err := appendGLB(sc, defaultHighriseGLBPath, houseWorld); err != nil {
 			return fmt.Errorf("highrise glb: %w", err)
 		}
+		deZFightHighriseScene(sc)
+		appendSubScene(out, sc)
 	}
 	out.HighriseInstEnd = len(out.Instances)
 

@@ -19,7 +19,7 @@ const (
 	baseColorGroup = render3d.PBRDrawGroup + 1
 )
 
-var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
+var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d.DepthLayerWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
@@ -44,7 +44,8 @@ struct VertexOut {
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
 	var out: VertexOut;
-	out.clip = camera.view_proj * vec4<f32>(in.pos, 1.0);
+	let entry = static_palette_entry(in.mat_id);
+	out.clip = apply_depth_layer(camera.view_proj * vec4<f32>(in.pos, 1.0), camera.proj, static_palette_depth_layer(entry));
 	out.world_pos = in.pos;
 	out.world_normal = in.normal;
 	out.uv = in.uv;
@@ -416,7 +417,9 @@ struct DepthVertexIn {
 fn vs_ssr_depth(in: DepthVertexIn) -> @builtin(position) vec4<f32> {
 	return camera.view_proj * vec4<f32>(in.pos, 1.0);
 }
+`
 
+var streetSSROccDepthWGSL = render3d.CameraWGSL + `
 struct OccDepthVertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -1428,10 +1431,14 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("create ssr depth pipeline: %w", err)
 	}
+	ssrOccDepthMod, err := gpu.CompileWGSL(streetSSROccDepthWGSL)
+	if err != nil {
+		return fmt.Errorf("compile ssr occ depth wgsl: %w", err)
+	}
 	r.ssrOccDepthPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.ssr_occ_depth_pipe",
 		Layouts:       []*gpu.BindGroupLayout{r.camBuf.Layout()},
-		Vertex:        gpu.ShaderStage{Module: ssrDepthMod, EntryPoint: "vs_ssr_occ_depth"},
+		Vertex:        gpu.ShaderStage{Module: ssrOccDepthMod, EntryPoint: "vs_ssr_occ_depth"},
 		VertexBuffers: staticVLayout,
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
@@ -1450,7 +1457,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	r.ssrOccDepthBackPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.ssr_occ_depth_back_pipe",
 		Layouts:       []*gpu.BindGroupLayout{r.camBuf.Layout()},
-		Vertex:        gpu.ShaderStage{Module: ssrDepthMod, EntryPoint: "vs_ssr_occ_depth"},
+		Vertex:        gpu.ShaderStage{Module: ssrOccDepthMod, EntryPoint: "vs_ssr_occ_depth"},
 		VertexBuffers: staticVLayout,
 		Primitive: gpu.PrimitiveState{
 			Topology:  gpu.TopologyTriangleList,
@@ -1788,16 +1795,29 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 	for mid, sm := range r.scene.Materials {
 		slot := min(mid+1, render3d.MaxStaticPaletteSlots-1)
 		customTag := float32(0)
+		depthLayer := float32(0)
 		if mid < r.scene.TowerMatStart && sm.AlphaMode != "BLEND" && isWetGroundMaterial(strings.ToLower(sm.Name)) {
 			customTag = 1.0
 		} else if wMode, ok := windowParallaxMode(sm.Name); ok {
 			customTag = float32(wMode)
+		}
+		if r.scene.HighriseInstEnd > r.scene.HighriseInstStart && mid >= r.scene.HighriseMatStart {
+			// Deterministic depth-layer priority for coplanar Highrise architectural shells via engine StaticPaletteSlot.DepthLayer:
+			// LouvreMetal & recessed Emissive_* lamp fixtures (+2) > Spandrel cladding & planter foliage (+1) > Concrete structure (0).
+			_, isEmissiveFixture := classifyEmissiveMaterial(sm.Name)
+			switch {
+			case sm.Name == "LouvreMetal" || isEmissiveFixture:
+				depthLayer = 2.0
+			case sm.Name == "Spandrel" || strings.HasPrefix(sm.Name, "Foliage"):
+				depthLayer = 1.0
+			}
 		}
 		r.paletteSlots[slot] = render3d.StaticPaletteSlot{
 			Material:    sm.PBR,
 			AlphaCutoff: sm.AlphaCutoff,
 			NormalScale: sm.NormalScale,
 			CustomTag:   customTag,
+			DepthLayer:  depthLayer,
 		}
 		if isStackGroupedLight(sm.Name) {
 			em, _ := stackCircuitColor(sm.Name, sm.PBR.Emissive)
@@ -1858,7 +1878,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					pipeKind = render3d.StaticPipeAlphaMask
 				} else if strings.Contains(nl, "lantern") || strings.Contains(nl, "chochin") {
 					pipeKind = render3d.StaticPipeCustom0
-				} else if strings.Contains(nl, "warm_lamp") {
+				} else if strings.Contains(nl, "warm_lamp") || strings.HasPrefix(nl, "emissive_realtime_warm_garden") {
 					pipeKind = render3d.StaticPipeCustom1
 				} else if _, ok := windowParallaxMode(mat.Name); ok {
 					pipeKind = render3d.StaticPipeCustom2
@@ -1943,21 +1963,25 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 
 func extractStreetEmissiveNodes(sc *streetScene, streetInsts []streetInstance, cellScale float32) []streetLightNode {
 	const (
-		catEmissiveLantern uint16 = uint16(streetKindLantern)
-		catEmissiveWindow  uint16 = uint16(streetKindWindow)
-		catEmissiveShop    uint16 = uint16(streetKindShop)
-		catEmissiveSign    uint16 = uint16(streetKindSign)
-		catEmissiveTerrace uint16 = 10
-		catStorefrontGlass uint16 = 11
+		catEmissiveLantern        uint16 = uint16(streetKindLantern)
+		catEmissiveWindow         uint16 = uint16(streetKindWindow)
+		catEmissiveShop           uint16 = uint16(streetKindShop)
+		catEmissiveSign           uint16 = uint16(streetKindSign)
+		catEmissiveTerrace        uint16 = 10
+		catStorefrontGlass        uint16 = 11
+		catRealtimeBuildingGarden uint16 = 12
+		catRealtimeBuildingArcade uint16 = 13
 	)
 
 	var (
-		lanternSrcs []render3d.EmissiveMeshSource
-		windowSrcs  []render3d.EmissiveMeshSource
-		shopSrcs    []render3d.EmissiveMeshSource
-		terraceSrcs []render3d.EmissiveMeshSource
-		signSrcs    []render3d.EmissiveMeshSource
-		glassSrcs   []render3d.EmissiveMeshSource
+		lanternSrcs        []render3d.EmissiveMeshSource
+		windowSrcs         []render3d.EmissiveMeshSource
+		shopSrcs           []render3d.EmissiveMeshSource
+		terraceSrcs        []render3d.EmissiveMeshSource
+		signSrcs           []render3d.EmissiveMeshSource
+		glassSrcs          []render3d.EmissiveMeshSource
+		realtimeGardenSrcs []render3d.EmissiveMeshSource
+		realtimeArcadeSrcs []render3d.EmissiveMeshSource
 	)
 	for _, inst := range streetInsts {
 		if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
@@ -2012,6 +2036,37 @@ func extractStreetEmissiveNodes(sc *streetScene, streetInsts []streetInstance, c
 		}
 	}
 
+	// Also scan placed hero buildings (The Stack & Highrise House) for Emissive_Realtime_* fixtures
+	// (sky-garden / roof-garden streetlamps, planter rings, and triumphal-arch arcade lamps) so every
+	// non-baked fixture illuminates surrounding geometry with real 3D point lights + voxel occlusion.
+	if sc.TowerInstStart >= 0 && sc.TowerInstStart < len(sc.Instances) {
+		for _, inst := range sc.Instances[sc.TowerInstStart:] {
+			if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
+				continue
+			}
+			sm := sc.Meshes[inst.MeshID]
+			for _, p := range sm.Primitives {
+				if len(p.Mesh.Positions) < 3 || p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
+					continue
+				}
+				mat := sc.Materials[p.MaterialID]
+				info, ok := classifyEmissiveMaterial(mat.Name)
+				if !ok || info.mode != "realtime" {
+					continue
+				}
+				if info.isArcade {
+					realtimeArcadeSrcs = append(realtimeArcadeSrcs, render3d.EmissiveMeshSource{
+						Mesh: p.Mesh, World: inst.World, Radiance: info.color, Category: catRealtimeBuildingArcade,
+					})
+				} else {
+					realtimeGardenSrcs = append(realtimeGardenSrcs, render3d.EmissiveMeshSource{
+						Mesh: p.Mesh, World: inst.World, Radiance: info.color, Category: catRealtimeBuildingGarden,
+					})
+				}
+			}
+		}
+	}
+
 	extractGroup := func(srcs []render3d.EmissiveMeshSource, cellXZ, cellY float32) []render3d.EmissiveLightCluster {
 		if len(srcs) == 0 {
 			return nil
@@ -2034,8 +2089,37 @@ func extractStreetEmissiveNodes(sc *streetScene, streetInsts []streetInstance, c
 	extracted = append(extracted, extractGroup(terraceSrcs, 3.8*cellScale, 2.5)...)
 	extracted = append(extracted, extractGroup(signSrcs, 5.4*cellScale, 4.0)...)
 	glassClusters := extractGroup(glassSrcs, 4.8*cellScale, 3.8)
+	realtimeGardenClusters := extractGroup(realtimeGardenSrcs, 4.0, 3.8)
+	realtimeArcadeClusters := extractGroup(realtimeArcadeSrcs, 4.2, 4.0)
 
-	nodes := make([]streetLightNode, 0, len(sc.Config.Points)+len(extracted)+len(glassClusters))
+	nodes := make([]streetLightNode, 0, len(sc.Config.Points)+len(extracted)+len(glassClusters)+len(realtimeGardenClusters)+len(realtimeArcadeClusters))
+	for _, c := range realtimeGardenClusters {
+		pos := c.Light.Position
+		pos.Y += 0.55
+		rad := float32(1.65)
+		rng := float32(18.0)
+		nodes = append(nodes, streetLightNode{
+			pos:      pos,
+			radius:   rng,
+			color:    c.Light.Color.Scale(rad),
+			kind:     streetKindLamp,
+			priority: rad * rng * 4.5,
+		})
+	}
+	for _, c := range realtimeArcadeClusters {
+		pos := c.Light.Position
+		// Step recessed arcade ceiling globes 0.65m downward into the arch vault air so 1m voxel occlusion never self-shadows.
+		pos.Y -= 0.65
+		rad := float32(2.05)
+		rng := float32(22.0)
+		nodes = append(nodes, streetLightNode{
+			pos:      pos,
+			radius:   rng,
+			color:    c.Light.Color.Scale(rad),
+			kind:     streetKindLamp,
+			priority: rad * rng * 5.0,
+		})
+	}
 	for _, p := range sc.Config.Points {
 		if p.Distance > 150.0 || (p.Pos[2] < 85.0 && p.Pos[1] > 40.0) {
 			continue
@@ -2593,7 +2677,12 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			} else if intensity <= 0.001 || nightGlow <= 0.005 {
 				mat.BaseColor = sl.baseMat.BaseColor.Scale(0.16)
 				mat.Emissive = math3d.Vec3{}
-			} else if strings.HasPrefix(sl.matName, "CeilingLight_") || strings.HasPrefix(sl.matName, "PodiumCeilingLight_") {
+			} else if info, ok := classifyEmissiveMaterial(sl.matName); ok && info.mode == "realtime" {
+				// Realtime garden lamp heads & recessed arcade globes: bright glowing core for HDR Bloom.
+				emScale := float32(intensity) * 1.75
+				mat.Emissive = sl.baseEmissive.Scale(emScale)
+			} else if strings.HasPrefix(sl.matName, "Emissive_Baked_") && (strings.Contains(sl.matName, "_Apt_") || strings.Contains(sl.matName, "_Podium")) ||
+				strings.HasPrefix(sl.matName, "CeilingLight_") || strings.HasPrefix(sl.matName, "PodiumCeilingLight_") {
 				emScale := float32(intensity) * 2.2
 				mat.Emissive = sl.baseEmissive.Scale(emScale)
 			} else {

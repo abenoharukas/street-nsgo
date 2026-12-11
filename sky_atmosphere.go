@@ -205,12 +205,22 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 	}.Norm()
 
 	moonEl := 34.0 * math.Pi / 180.0
-	moonAz := 32.0 * math.Pi / 180.0
+	moonAz := -128.0 * math.Pi / 180.0
 	moonDir := math3d.Vec3{
 		X: float32(math.Cos(moonEl) * math.Sin(moonAz)),
 		Y: float32(math.Sin(moonEl)),
 		Z: float32(-math.Cos(moonEl) * math.Cos(moonAz)),
 	}.Norm()
+	twilightEl := 25.0 * math.Pi / 180.0
+	twilightAz := -112.0 * math.Pi / 180.0
+	twilightDir := math3d.Vec3{
+		X: float32(math.Cos(twilightEl) * math.Sin(twilightAz)),
+		Y: float32(math.Sin(twilightEl)),
+		Z: float32(-math.Cos(twilightEl) * math.Cos(twilightAz)),
+	}.Norm()
+
+	// Civil-twilight Blue Hour (~18:15–19:35, peaking at 18:45): electric cobalt sky + twilight key light.
+	blueHourF := atmoSmoothstep(18.0, 18.55, h) * (1.0 - atmoSmoothstep(19.15, 20.05, h))
 	moonMix := 1.0 - atmoSmoothstep(-10.0, -3.0, elevDeg)
 	dirMix := float32(moonMix)
 	sunDir = math3d.Vec3{
@@ -218,10 +228,19 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 		Y: sunDir.Y + (moonDir.Y-sunDir.Y)*dirMix,
 		Z: sunDir.Z + (moonDir.Z-sunDir.Z)*dirMix,
 	}.Norm()
+	if blueHourF > 0.01 {
+		bf := float32(blueHourF)
+		sunDir = math3d.Vec3{
+			X: sunDir.X + (twilightDir.X-sunDir.X)*bf,
+			Y: sunDir.Y + (twilightDir.Y-sunDir.Y)*bf,
+			Z: sunDir.Z + (twilightDir.Z-sunDir.Z)*bf,
+		}.Norm()
+	}
 
 	dayFade := atmoSmoothstep(-3.5, 4.0, elevDeg)
 	highBoost := atmoSmoothstep(4.0, 35.0, elevDeg)
-	sunIntensity := float32((0.55+1.55*dayFade+1.05*highBoost)*(1-moonMix) + 0.18*moonMix)
+	nightKey := 0.48 + (0.78-0.48)*blueHourF
+	sunIntensity := float32((0.55+1.55*dayFade+1.05*highBoost)*(1-moonMix) + nightKey*moonMix)
 	sunDisc := float32(atmoSmoothstep(-1.0, 2.0, elevDeg)) * float32(1-moonMix)
 
 	// Lamps follow solar elevation, not fixed clock windows: they come up
@@ -232,7 +251,6 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 	// WebGPU-matched sky parameters: horizon afterglow, stars, moon, 2-layer clouds & Tyndall beams.
 	nightF := 1.0 - atmoSmoothstep(-10.0, 12.0, elevDeg)
 	deepNightF := 1.0 - atmoSmoothstep(-14.0, -3.5, elevDeg)
-	blueHourF := atmoSmoothstep(-11.0, -5.0, elevDeg) * (1.0 - atmoSmoothstep(-5.0, 2.0, elevDeg))
 	dawnDuskGlow := atmoSmoothstep(-9.0, 2.0, elevDeg) * (1.0 - atmoSmoothstep(2.0, 16.0, elevDeg))
 	fireCloudF := dawnDuskGlow * (1.0 - deepNightF*0.70)
 	afterglow := math.Min(0.94, math.Max(0.0, dawnDuskGlow*0.92+blueHourF*0.62))
@@ -268,12 +286,18 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 	cloudShadow := lerpV3(atmoParseHexLinear("2c354c"), atmoParseHexLinear("182138"), float32(blueHourF*0.75))
 	roseCol := atmoParseHexLinear("e38578")
 
+	sunCol := lerpHex(k0.SunColor, k1.SunColor)
+	if moonMix > 0.01 {
+		nightSunCol := lerpV3(atmoParseHexLinear("8eb4eb"), atmoParseHexLinear("7aaeff"), float32(blueHourF))
+		sunCol = lerpV3(sunCol, nightSunCol, float32(moonMix))
+	}
+
 	return AtmosphereState{
 		Zenith:            lerpHex(k0.Zenith, k1.Zenith),
 		MidSky:            lerpHex(k0.MidSky, k1.MidSky),
 		Horizon:           lerpHex(k0.Horizon, k1.Horizon),
 		GlowColor:         glowCol,
-		SunColor:          lerpHex(k0.SunColor, k1.SunColor),
+		SunColor:          sunCol,
 		HemiSky:           lerpHex(k0.HemiSky, k1.HemiSky),
 		HemiGround:        lerpHex(k0.HemiGround, k1.HemiGround),
 		FogColor:          lerpHex(k0.FogColor, k1.FogColor),
@@ -467,7 +491,11 @@ fn eval_hemisphere_ibl(n_in: vec3<f32>, v: vec3<f32>, base_color: vec3<f32>, met
 	let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
 	let hemi_col = mix(atmo.hemi_ground.rgb, atmo.hemi_sky.rgb, hemi_t);
 	let kd = (1.0 - m) * (0.68 + 0.32 * hemi_t);
-	let diff_ibl = hemi_col * base_color * kd * atmo.sky_mid.w;
+	let env_up = clamp(n.y, 0.0, 1.0);
+	let env_sky = mix(vec3<f32>(0.38, 0.52, 0.70), vec3<f32>(0.18, 0.30, 0.50), smoothstep(0.25, 0.92, env_up));
+	let env_col = mix(vec3<f32>(0.56, 0.60, 0.66), env_sky, smoothstep(0.0, 0.38, env_up));
+	let env_diff = env_col * base_color * (1.0 - m) * atmo.sky_zenith.w * 0.45;
+	let diff_ibl = hemi_col * base_color * kd * atmo.sky_mid.w + env_diff;
 
 	let refl = reflect(-v, n);
 	let f0 = mix(vec3<f32>(0.04, 0.04, 0.04), base_color, m);

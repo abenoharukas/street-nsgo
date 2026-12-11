@@ -1,12 +1,12 @@
 module street-nsgo
 
-go 1.27.4
+go 1.27.5
 
 tool github.com/nsgo-dev/nsgo/cmd/nsgo
 
 require (
 	github.com/nsgo-dev/game v0.4.0-rc.3.0.20261205013953-cf5a36b751bc
-	github.com/nsgo-dev/nsgo v0.5.1-nightly.20261208.0.20261208141945-f98798a613eb
+	github.com/nsgo-dev/nsgo v0.5.1-nightly.20261208.0.20261209102352-81128a998b76
 )
 
 require (
@@ -46,4 +46,4 @@ require (
 	rsc.io/qr v0.2.0 // indirect
 )
 
-replace github.com/nsgo-dev/game => ../nsgo-game
+replace github.com/nsgo-dev/game => ../nsgo-game-depth-layer
