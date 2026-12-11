@@ -281,6 +281,7 @@ func Root(cx *core.Scope) core.Node {
 	shadowsSig := core.NewSignal(cx, true)
 	postFXSig := core.NewSignal(cx, true)
 	rainSig := core.NewSignal(cx, false)
+	animeSig := core.NewSignal(cx, true)
 	flyModeSig := core.NewSignal(cx, false)
 	fpsSig := core.NewSignal(cx, 0.0)
 	statusSig := core.NewSignal(cx, "Generating procedural street + loading The Stack & Highrise...")
@@ -352,6 +353,9 @@ func Root(cx *core.Scope) core.Node {
 	cx.OnKey("5", func() { applyTimePreset(17.5) })
 	cx.OnKey("6", func() { applyTimePreset(18.75) })
 	cx.OnKey("7", func() { applyTimePreset(22.5) })
+	toggleAnime := func() { animeSig.Set(!animeSig.Get()) }
+	cx.OnKey("9", toggleAnime)
+	cx.OnKey("c", toggleAnime)
 	cx.OnKey("r", setWalk)
 	// Claim Space at window scope so focused UI buttons don't swallow jump / double-tap flight.
 	cx.OnKey("space", func() {})
@@ -460,6 +464,15 @@ func Root(cx *core.Scope) core.Node {
 								},
 								Style: core.Style{FontSize: 10, FontFamily: ui.Mono, FontWeight: core.FontWeightSemibold, Color: accentCol},
 							},
+							core.Text{
+								ContentFunc: func() string {
+									if animeSig.Get() {
+										return "80s CEL"
+									}
+									return "PBR"
+								},
+								Style: core.Style{FontSize: 10, FontFamily: ui.Mono, FontWeight: core.FontWeightSemibold, Color: core.RGB(0xffb86c)},
+							},
 						},
 					},
 					core.Text{ContentFunc: statusSig.Get, Style: core.Style{FontSize: 11, FontFamily: ui.Mono, Color: textMuted}},
@@ -552,6 +565,13 @@ func Root(cx *core.Scope) core.Node {
 					core.View{
 						Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
 						Children: []core.Node{
+							core.Text{Content: "80s Cel / 赛璐珞手绘", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: core.RGB(0xffc98b)}},
+							ui.Switch{Label: "80s Cel", Size: ui.SizeSmall, Checked: animeSig.Get, OnChange: animeSig.Set},
+						},
+					},
+					core.View{
+						Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
+						Children: []core.Node{
 							core.Text{Content: "CSM Shadows", Style: core.Style{FontSize: 12, Color: textPrimary}},
 							ui.Switch{Label: "CSM Shadows", Size: ui.SizeSmall, Checked: shadowsSig.Get, OnChange: shadowsSig.Set},
 						},
@@ -594,7 +614,7 @@ func Root(cx *core.Scope) core.Node {
 				},
 				Children: []core.Node{
 					core.Text{
-						Content: "Drag: Look  ·  WASD: Walk/Fly  ·  Space: Jump  ·  2×Space: Fly (Space Up / Shift Down)  ·  1/2/0: Views  ·  3-7: Time",
+						Content: "Drag: Look  ·  WASD: Walk/Fly  ·  Space: Jump  ·  2×Space: Fly  ·  C/9: 80s Cel/PBR  ·  1/2/0/8: Views  ·  3-7: Time",
 						Style:   core.Style{FontSize: 11, Color: textMuted},
 					},
 				},
@@ -691,6 +711,7 @@ func Root(cx *core.Scope) core.Node {
 				h = 1
 			}
 			c := cam.camera(float32(w) / float32(h))
+			renderer.AnimeMode = animeSig.Get()
 			renderer.Draw(f, c, hourSig.Get(), float32(exposureSig.Get()), fogSig.Get(), shadowsSig.Get(), postFXSig.Get(), rainSig.Get())
 
 			frameTick++

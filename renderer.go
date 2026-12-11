@@ -25,7 +25,7 @@ var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(3) @binding(9) var normal_tex: texture_2d<f32>;
 @group(3) @binding(10) var mr_tex: texture_2d<f32>;
-` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + VoxelOccWGSLAt(baseColorGroup, 13) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + HighriseLightWGSLAt(baseColorGroup, 11, 12) + `
+` + AtmosphereWGSLAt(baseColorGroup, 2) + render3d.CSMWGSLAt(baseColorGroup, 4) + VoxelOccWGSLAt(baseColorGroup, 13) + StackLightWGSLAt(baseColorGroup, 7) + StreetLightWGSLAt(baseColorGroup, 8) + HighriseLightWGSLAt(baseColorGroup, 11, 12) + animeSurfaceHelpersWGSL + `
 struct VertexIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
@@ -83,11 +83,14 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>, front_facing: bool) -> 
 	let mat_rough = sqrt(clamp(raw_rough * raw_rough + min(n_var * 0.5, 0.25), 0.0016, 1.0));
 
 	var mapped_n = geom_n;
-	if (dist < 52.0) {
+	if (dist < 52.0 && atmo.hemi_ground.w <= 0.5) {
 		mapped_n = eval_cotangent_normal(geom_n, dp1, dp2, duv1, duv2, norm_sample, 0.48);
 	}
+	let ndl_probe = dot(geom_n, normalize(atmo.sun_dir.xyz));
+	let fw_hint = abs(dpdx(ndl_probe)) + abs(dpdy(ndl_probe));
 
-	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, base_color, mat_rough, mat_metal, dist, pbr_draw.pbr_params.w);
+	let wet_flag = anime_unpack_wet_flag(pbr_draw.pbr_params.w);
+	let dw = eval_drenched_wet(in.world_pos, geom_n, mapped_n, base_color, mat_rough, mat_metal, dist, wet_flag);
 	let eff_base = dw.base;
 	let eff_normal = dw.normal;
 	let eff_rough = dw.roughness;
@@ -164,6 +167,26 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>, front_facing: bool) -> 
 	let em_raw = pbr_draw.emissive_cutoff.rgb * em_texel.rgb * atmo.fog_color.w;
 	let em_luma = dot(em_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
 	let em_soft = em_raw / (1.0 + em_luma * 0.42 * night_t);
+
+	if (atmo.hemi_ground.w > 0.5) {
+		return shade_anime_surface(
+			in.world_pos,
+			geom_n,
+			view_dir,
+			dist,
+			base_color,
+			mat_metal,
+			mat_rough,
+			pbr_draw.pbr_params.w,
+			eff_shadow,
+			stack_occ,
+			dw.damp,
+			dw.puddle,
+			stack_lit + street_lit + corridor_gi + house_lit,
+			em_soft,
+			fw_hint,
+		);
+	}
 
 	var lit = direct_lit + ibl_lit + stack_lit + street_lit + corridor_gi + house_lit + em_soft;
 	lit = apply_aerial_fog(lit, dist, view_dir);
@@ -266,6 +289,15 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 		pbr_draw.pbr_params.y,
 	) * night_glass_ibl + stack_glass_lit + street_glass_lit + glass_scatter + pbr_draw.emissive_cutoff.rgb * em_texel.rgb * atmo.fog_color.w;
 
+	let g_coord = (in.world_pos.x + in.world_pos.z + in.world_pos.y * 1.15) * 0.16;
+	let g_fw = abs(dpdx(g_coord)) + abs(dpdy(g_coord));
+	if (atmo.hemi_ground.w > 0.5) {
+		let bands = anime_glass_bands(g_coord, g_fw);
+		var a_glass = lit + vec3<f32>(0.75, 0.86, 1.04) * (bands * mix(0.36, 0.14, night_t_alpha));
+		a_glass = anime_apply_aerial_haze(a_glass, dist, view_dir);
+		return vec4<f32>(anime_tonemap_srgb(a_glass * atmo.params.z), alpha);
+	}
+
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
 	let mapped = aces_tonemap(lit * atmo.params.z);
@@ -364,6 +396,20 @@ fn fs_lantern(in: VertexOut) -> @location(0) vec4<f32> {
 	let paper_glow = base_color * vec3<f32>(1.0, 0.80, 0.52) * (0.18 + 0.78 * scatter);
 	let bulb_hot = base_color * vec3<f32>(1.0, 0.96, 0.85) * (bulb * 2.90);
 	let lantern_em = (paper_glow + bulb_hot) * atmo.fog_color.w;
+
+	if (atmo.hemi_ground.w > 0.5) {
+		// Cel-banded chochin paper lantern: crisp hot center core + warm coral-amber paper step + halation boost
+		let cel_bulb = smoothstep(0.28, 0.46, bulb);
+		let cel_body = smoothstep(0.18, 0.34, scatter);
+		let cel_em = (base_color * vec3<f32>(1.04, 0.66, 0.36) * (0.26 + 0.74 * cel_body) +
+			base_color * vec3<f32>(1.06, 0.96, 0.80) * (cel_bulb * 2.65)) * atmo.fog_color.w;
+		var a_lit = direct_lit * 0.65 + ibl_lit * 0.75 + cel_em;
+		a_lit = anime_apply_aerial_haze(a_lit, dist, view_dir);
+		let a_exp = a_lit * atmo.params.z;
+		let a_srgb = anime_tonemap_srgb(a_exp);
+		let a_hdr = base_color * vec3<f32>(1.0, 0.85, 0.60) * ((0.30 + cel_bulb * 0.65) * night_t);
+		return vec4<f32>(a_srgb + a_hdr, 1.0);
+	}
 
 	var lit = direct_lit + ibl_lit + lantern_em;
 	lit = apply_aerial_fog(lit, dist, view_dir);
@@ -750,6 +796,48 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 	let omv4 = omv3 * omv;
 	// Thin dielectric water-film Fresnel: keeps granite stone paver texture visible in foreground
 	// while standing puddles & wet paver tops keep continuous water sheen all the way to the camera's feet.
+	if (atmo.hemi_ground.w > 0.5) {
+		// 80s Anime Water-Wave Ribbon Reflections: deep cobalt-indigo wet base + colorful neon/lantern/sunset
+		// horizontal water ribbons (broad & relaxed in foreground, fine silk bands in distance, 12fps stepped shimmer!).
+		let t12 = atmo.rose_color.w;
+		let cam_r = normalize(vec3<f32>(atmo.cam_right.x, 0.0, atmo.cam_right.z));
+		let cam_f = normalize(vec3<f32>(atmo.cam_fwd.x, 0.0, atmo.cam_fwd.z));
+		let rel_xz = in.world_pos - camera.eye.xyz;
+		let u_lat = dot(rel_xz, cam_r);
+		let v_fwd = max(dot(rel_xz, cam_f), 1.5);
+		// Logarithmic perspective wave coordinate: broad near camera's feet, silky in the distance!
+		let q_depth = log(v_fwd + 1.2) * 10.5;
+		let warp = pg_wet_noise(vec2<f32>(u_lat * 0.32, q_depth * 0.95 + t12 * 1.2)) - 0.5;
+		let wave_field = pg_wet_fbm2(vec2<f32>(u_lat * 0.24 + warp * 1.25, q_depth * 2.15 - t12 * 1.65));
+		let ribbon = smoothstep(0.44, 0.49, wave_field);
+		let crest = smoothstep(0.64, 0.69, wave_field);
+
+		let night_w = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+		// Separate colorful neon/lantern/sunset reflection highlights from neutral overcast sky sheen
+		// so dark wet asphalt stays rich midnight-indigo while eating colored neon & amber lights into wave ribbons!
+		let sky_base_lum = dot(sky_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+		let refl_lum = dot(refl_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+		let refl_peak = max(refl_col.r, max(refl_col.g, refl_col.b));
+		let refl_min = min(refl_col.r, min(refl_col.g, refl_col.b));
+		let chroma = refl_peak - refl_min;
+		let light_excess = max(refl_col - sky_srgb * mix(0.80, 1.15, night_w), vec3<f32>(0.0));
+		let raw_energy = light_excess * 1.15 + refl_col * (smoothstep(0.12, 0.42, chroma) * 0.85 * night_w);
+		// Softly compress white blowouts while keeping saturated amber lantern & neon sign colors rich in water ribbons!
+		let color_energy = (raw_energy / (vec3<f32>(1.0) + raw_energy * 0.75)) * mix(vec3<f32>(1.0), vec3<f32>(1.08, 0.94, 0.82), night_w * 0.45);
+
+		let day_water = mix(sky_srgb * 0.62, sky_srgb * 1.02, ribbon);
+		let night_water_base = vec3<f32>(0.022, 0.044, 0.130) + sky_srgb * 0.12;
+		let night_ribbons = night_water_base + color_energy * (0.18 + 0.88 * ribbon + 0.45 * crest);
+		let cel_refl = mix(day_water + light_excess * 0.65 * ribbon, night_ribbons, night_w);
+
+		let fres_paver = mix(0.05, 0.34, omv4);
+		let fres_puddle = mix(0.18, 0.54, omv3);
+		let light_boost = smoothstep(0.20, 0.88, max(refl_lum - sky_base_lum, chroma)) * 0.22 * ribbon;
+		let anime_fres = clamp((mix(fres_paver, fres_puddle, dw.puddle) + light_boost) * dw.damp * dist_atten, 0.0, 0.64);
+		let clamped_a = min(cel_refl, vec3<f32>(1.20, 1.20, 1.20));
+		return vec4<f32>(clamped_a * anime_fres, anime_fres);
+	}
+
 	let refl_luma = dot(refl_col, vec3<f32>(0.2126, 0.7152, 0.0722));
 	let bright_lift = smoothstep(0.32, 1.12, refl_luma) * 0.30;
 	let paver_fres = mix(0.095, 0.58, omv4) * 0.62;
@@ -816,8 +904,10 @@ type stackLightEntry struct {
 // Renderer manages NSGo render3d resources (CSM shadows, SkyDome, PostStack3D SSAO+Bloom, StaticShadowGrid)
 // and progressive GPU upload for the street scene.
 type Renderer struct {
-	cx  *core.Scope
-	dev *gpu.Device
+	cx        *core.Scope
+	dev       *gpu.Device
+	AnimeMode bool
+	anime     animeStylePipeline
 
 	camBuf              *render3d.CameraBuffer
 	lights              *render3d.GPULightBuffer
@@ -1204,6 +1294,9 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	sceneDepthFmt := r.msaa.DepthFormat()
 	sceneSamples := r.msaa.SampleCount()
 	staticVLayout := []gpu.VertexBufferLayout{render3d.StaticBatchVertexLayout()}
+	if err := r.anime.init(cx, dev, layouts, sceneColorFmt); err != nil {
+		return fmt.Errorf("init anime pipeline: %w", err)
+	}
 
 	r.pipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.lit_pbr",
@@ -1796,10 +1889,17 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		slot := min(mid+1, render3d.MaxStaticPaletteSlots-1)
 		customTag := float32(0)
 		depthLayer := float32(0)
-		if mid < r.scene.TowerMatStart && sm.AlphaMode != "BLEND" && isWetGroundMaterial(strings.ToLower(sm.Name)) {
+		isTowerMat := mid >= r.scene.TowerMatStart
+		isWetMat := false
+		if !isTowerMat && sm.AlphaMode != "BLEND" && isWetGroundMaterial(strings.ToLower(sm.Name)) {
 			customTag = 1.0
-		} else if wMode, ok := windowParallaxMode(sm.Name); ok {
+			isWetMat = true
+		}
+		if wMode, ok := windowParallaxMode(sm.Name); ok && !isWetMat {
 			customTag = float32(wMode)
+		} else {
+			animeKind := classifyAnimeMaterialKind(sm.Name, isTowerMat, isWetMat)
+			customTag = customTag + float32(animeKind)*8.0
 		}
 		if r.scene.HighriseInstEnd > r.scene.HighriseInstStart && mid >= r.scene.HighriseMatStart {
 			// Deterministic depth-layer priority for coplanar Highrise architectural shells via engine StaticPaletteSlot.DepthLayer:
@@ -2627,7 +2727,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			_ = r.post.Resize(r.dev, rw, rh)
 		}
 	}
-	_ = r.post.SetBloom(postFXEnabled, render3d.BloomConfig{})
+	_ = r.post.SetBloom(postFXEnabled && !r.AnimeMode, render3d.BloomConfig{})
 
 	r.camBuf.WriteCamera(&cam)
 
@@ -2655,7 +2755,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	rainTime := float32(math.Mod(time.Since(r.startTime).Seconds(), 3600.0))
 
 	// Update shared 24h atmosphere & 3D sky dome uniform.
-	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled, rainAmount, rainTime)
+	r.skyDome.Update(r.dev, atmo, cam, aspect, r.fogNear, r.fogFar, exposure, fogEnabled, rainAmount, rainTime, r.AnimeMode)
 
 	// Update The Stack's 64 circuits + 3D slab lights when hour changes (always stays 100% lit).
 	if r.uploadDone && (len(r.stackLights) > 0 || r.stackSys != nil) && (!r.stackLightsReady || math.Abs(r.lastStackLightHour-hour) > 1e-3) {
@@ -3014,6 +3114,92 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				compPass.End()
 				postSrc = r.ssrCompRT.Color
 			}
+		}
+	}
+	// 1980s Gouache + Cel-Anime dual-track post pipeline (1x G-Buffer -> Colored-Pencil / 12fps Line-Boil Ink -> Rostrum Stand Film Halation).
+	if r.AnimeMode && r.uploadDone && rw > 0 && rh > 0 &&
+		r.anime.ensureTargets(r.cx, r.dev, rw, rh, r.msaa.ColorFormat(), postSrc, r.ssrLinearSamp, r.ssrPointSamp) {
+		gp := frame.BeginRenderPass(gpu.RenderPassDesc{
+			Label: "street.anime_gbuf",
+			ColorAttachments: []gpu.ColorAttachment{{
+				Texture:    r.anime.gbufRT.Color,
+				LoadOp:     gpu.LoadClear,
+				StoreOp:    gpu.StoreStore,
+				ClearColor: core.RGBA(0x8080ff, 0),
+			}},
+			DepthStencil: &gpu.DepthStencilAttachment{
+				Texture:      r.anime.gbufRT.Depth,
+				DepthLoadOp:  gpu.LoadClear,
+				DepthStoreOp: gpu.StoreStore,
+				ClearDepth:   1.0,
+			},
+		})
+		if gp != nil && len(draws) > 0 && r.palette.Valid() {
+			drawGBuf := func(pipe *gpu.Pipeline, list []int) {
+				if len(list) == 0 || pipe == nil || !pipe.Valid() {
+					return
+				}
+				gp.SetPipeline(pipe)
+				gp.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+				r.lights.Bind(gp)
+				r.palette.Bind(gp, render3d.PBRDrawGroup)
+				var lastTG *gpu.BindGroup
+				var lastVB, lastIB *gpu.Buffer
+				for _, idx := range list {
+					d := &draws[idx]
+					tg := r.drawTexGroups[idx]
+					if tg != lastTG {
+						gp.SetBindGroup(baseColorGroup, tg)
+						lastTG = tg
+					}
+					d.Draw(gp, &lastVB, &lastIB)
+				}
+			}
+			drawGBuf(r.anime.gbufOpaquePipe, opaqueList)
+			drawGBuf(r.anime.gbufDoublePipe, doubleList)
+			drawGBuf(r.anime.gbufMaskPipe, maskList)
+			drawGBuf(r.anime.gbufMaskPipe, lanternList)
+			drawGBuf(r.anime.gbufOpaquePipe, lampList)
+			drawGBuf(r.anime.gbufWindowPipe, windowList)
+			gp.End()
+		}
+
+		nearZ := cam.Projection.Near
+		if nearZ <= 0.01 {
+			nearZ = 1.2
+		}
+		farZ := cam.Projection.Far
+		if farZ <= nearZ {
+			farZ = 3500.0
+		}
+		time12 := float32(math.Floor(float64(rainTime)*12.0) / 12.0)
+		nightT := clamp01(atmo.NightGlow / 1.25)
+		r.anime.updateUniform(r.dev, rw, rh, nearZ, farZ, rainTime, time12, nightT, rainAmount, atmo, exposure)
+
+		runFS := func(label string, rt *gpu.RenderTarget, pipe *gpu.Pipeline, bg *gpu.BindGroup) bool {
+			p := frame.BeginRenderPass(gpu.RenderPassDesc{
+				Label: label,
+				ColorAttachments: []gpu.ColorAttachment{{
+					Texture: rt.Color,
+					LoadOp:  gpu.LoadClear,
+					StoreOp: gpu.StoreStore,
+				}},
+			})
+			if p == nil {
+				return false
+			}
+			p.SetPipeline(pipe)
+			p.SetBindGroup(0, bg)
+			p.Draw(3, 0)
+			p.End()
+			return true
+		}
+
+		if runFS("street.anime_ink", r.anime.inkRT, r.anime.inkPipe, r.anime.inkBG) &&
+			runFS("street.anime_glow_h", r.anime.glowTempRT, r.anime.glowHPipe, r.anime.glowHBG) &&
+			runFS("street.anime_glow_v", r.anime.glowRT, r.anime.glowVPipe, r.anime.glowVBG) &&
+			runFS("street.anime_stand", r.anime.finalRT, r.anime.standPipe, r.anime.standBG) {
+			postSrc = r.anime.finalRT.Color
 		}
 	}
 	t2 := time.Now()

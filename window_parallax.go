@@ -428,6 +428,28 @@ fn fs_window(in: VertexOut) -> @location(0) vec4<f32> {
 
 	let em_raw = pbr_draw.emissive_cutoff.rgb * em_texel.rgb * atmo.fog_color.w;
 	let window_em = eval_window_emission(mode_id, geom_n, ray_world, dist_sq, in.uv) * em_raw;
+	let glass_coord = (in.world_pos.x + in.world_pos.z + in.world_pos.y * 1.18) * 0.22;
+	let glass_fw = abs(dpdx(glass_coord)) + abs(dpdy(glass_coord));
+
+	if (atmo.hemi_ground.w > 0.5) {
+		// 80s Cel/Gouache Window: posterized warm room flat + twin diagonal white/sky glass reflection bands!
+		let room_lum = max(window_em.r, max(window_em.g, window_em.b));
+		let room_hue = select(vec3<f32>(1.0, 0.78, 0.48), window_em / max(room_lum, 1e-4), room_lum > 0.002);
+		let cel_room = room_hue * (smoothstep(0.03, 0.10, room_lum) * 0.34 + smoothstep(0.18, 0.34, room_lum) * 0.58 + room_lum * 0.28);
+
+		let bands = anime_glass_bands(glass_coord, glass_fw);
+		let sky_pane = mix(vec3<f32>(0.10, 0.18, 0.38), atmo.sky_mid.rgb * 0.85 + vec3<f32>(0.04, 0.07, 0.16), 1.0 - night_t * 0.72);
+		let band_col = mix(vec3<f32>(0.78, 0.88, 1.05), atmo.glow_color.rgb + vec3<f32>(0.65, 0.62, 0.68), atmo.sky_sun_dir.w * 0.55);
+		var a_lit = base_color * 0.45 + sky_pane * (0.42 + 0.38 * eff_shadow) +
+			band_col * (bands * mix(0.42, 0.16, night_t)) +
+			anime_posterize_light_pool(street_lit, 0.5) * 0.85 +
+			cel_room * 1.15;
+		a_lit = anime_apply_aerial_haze(a_lit, dist, view_dir);
+		let a_exp = a_lit * atmo.params.z;
+		let a_srgb = anime_tonemap_srgb(a_exp);
+		let a_hdr = min(max(a_exp - vec3<f32>(0.95), vec3<f32>(0.0)) * 0.32, vec3<f32>(0.65));
+		return vec4<f32>(a_srgb + a_hdr, 1.0);
+	}
 
 	var lit = direct_lit + ibl_lit + street_lit + window_em;
 	lit = apply_aerial_fog(lit, dist, view_dir);

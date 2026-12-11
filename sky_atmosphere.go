@@ -327,7 +327,7 @@ func SampleAtmosphereKeyframes(hour float64, keys []AtmosphereKeyframe) Atmosphe
 
 // EncodeAtmosphereUniform packs an [AtmosphereState], fog range, exposure, rain state, and camera basis
 // into a 192-byte GPU uniform block matching [AtmosphereWGSLAt] and [SkyDomePipeline].
-func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool, rainAmount, rainTime float32) []byte {
+func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool, rainAmount, rainTime float32, animeMode ...bool) []byte {
 	if len(dst) < AtmosphereUniformSize {
 		dst = make([]byte, AtmosphereUniformSize)
 	}
@@ -380,6 +380,12 @@ func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Came
 		fogCol = lerpV(fogCol, atmoParseHexLinear("4a5562"), 0.45*(1.0-nightF*0.7)*rainAmount)
 	}
 
+	animeFlag := float32(0)
+	if len(animeMode) > 0 && animeMode[0] {
+		animeFlag = 1
+	}
+	time12 := float32(math.Floor(float64(rainTime)*12.0) / 12.0)
+
 	vals := [80]float32{
 		fogCol.X, fogCol.Y, fogCol.Z, state.NightGlow,
 		fogNear, fogFar, exposure, fogFlag,
@@ -388,7 +394,7 @@ func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Came
 		horizon.X, horizon.Y, horizon.Z, rainAmount,
 		state.GlowColor.X, state.GlowColor.Y, state.GlowColor.Z, state.GlowStrength,
 		state.HemiSky.X, state.HemiSky.Y, state.HemiSky.Z, rainTime,
-		state.HemiGround.X, state.HemiGround.Y, state.HemiGround.Z, 0,
+		state.HemiGround.X, state.HemiGround.Y, state.HemiGround.Z, animeFlag,
 		state.SunDir.X, state.SunDir.Y, state.SunDir.Z, state.SunDisc,
 		camFwd.X, camFwd.Y, camFwd.Z, 0,
 		skyRight.X, skyRight.Y, skyRight.Z, 0,
@@ -400,7 +406,7 @@ func EncodeAtmosphereUniform(dst []byte, state AtmosphereState, cam scene3d.Came
 		state.FireCloudColor.X, state.FireCloudColor.Y, state.FireCloudColor.Z, cloudDarkness,
 		state.FireCloudGold.X, state.FireCloudGold.Y, state.FireCloudGold.Z, fireStrength,
 		state.CloudShadowColor.X, state.CloudShadowColor.Y, state.CloudShadowColor.Z, tyndall,
-		state.RoseColor.X, state.RoseColor.Y, state.RoseColor.Z, 0,
+		state.RoseColor.X, state.RoseColor.Y, state.RoseColor.Z, time12,
 	}
 	for i, v := range vals {
 		binary.LittleEndian.PutUint32(dst[i*4:(i+1)*4], math.Float32bits(v))
@@ -621,17 +627,19 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 	let sun_term = (pow(sun_dot, 1600.0) * 14.0 * sun_clear + pow(sun_dot, 14.0) * 0.42 + pow(sun_dot, 3.8) * 0.12) * atmo.sun_dir.w;
 	col = col + atmo.sun_color.rgb * (sun_term * sun_elev);
 
-	// Twinkling stars at night
+	// Twinkling stars at night (12fps stepped twinkle in 80s anime mode)
+	let anime_mode = atmo.hemi_ground.w > 0.5;
 	let star_intensity = atmo.sun_color.w;
-	let u_time = atmo.hemi_sky.w;
+	let u_time = select(atmo.hemi_sky.w, atmo.rose_color.w, anime_mode);
 	if (star_intensity > 0.01 && up > 0.03) {
-		let star_cell = floor(rd * 340.0);
+		let star_cell = floor(rd * select(340.0, 260.0, anime_mode));
 		let star_seed = sky_hash3(star_cell);
-		if (star_seed > 0.9915) {
-			let twinkle = 0.65 + sin(u_time * 2.2 + star_seed * 80.0) * 0.35;
+		let star_thresh = select(0.9915, 0.9885, anime_mode);
+		if (star_seed > star_thresh) {
+			let twinkle = 0.60 + sin(u_time * 3.1 + star_seed * 80.0) * 0.40;
 			let star_mask = smoothstep(0.03, 0.32, up) * (1.0 - smoothstep(0.25, 0.78, cloud_cover));
-			let star_bright = ((star_seed - 0.9915) / 0.0085) * twinkle * star_mask * star_intensity * 1.35;
-			col = col + vec3<f32>(0.88, 0.93, 1.0) * star_bright;
+			let star_bright = ((star_seed - star_thresh) / (1.0 - star_thresh)) * twinkle * star_mask * star_intensity * select(1.35, 1.85, anime_mode);
+			col = col + vec3<f32>(0.90, 0.94, 1.0) * star_bright;
 		}
 	}
 
@@ -646,36 +654,95 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 		col = col + vec3<f32>(0.88, 0.92, 0.98) * ((moon_disc * 1.05 + moon_halo) * moon_clear * moon_vis);
 	}
 
-	// Two-layer procedural FBM clouds (day/night clouds + fire ribbons + dark sunset silhouettes)
+	// Two-layer procedural FBM clouds (3-tone hand-painted poster-color cumulus & stratus in 80s anime mode)
 	var cloud_coverage: f32 = 0.0;
 	let fire_strength = atmo.fire_gold.w;
 	let cloud_darkness = atmo.fire_color.w;
 	if (up > 0.010 && cloud_cover > 0.02) {
-		let wind_drift = vec2<f32>(u_time * 0.006, u_time * 0.0024);
-		let uv = (rd.xz / (up + 0.18)) * 0.46 + vec2<f32>(7.3, 2.1) + wind_drift;
-		let streak = sky_fbm(uv * vec2<f32>(0.55, 2.45));
-		let wisps = sky_fbm(uv * vec2<f32>(1.4, 3.8) + vec2<f32>(3.1, -1.7));
-		let pattern = streak * 0.68 + wisps * 0.32;
-		let threshold = mix(0.60, 0.44, cloud_cover);
-		let coverage = smoothstep(threshold, threshold + 0.16, pattern) * smoothstep(0.012, 0.10, up);
-		cloud_coverage = coverage;
-		let density = clamp((pattern - threshold) / 0.22, 0.0, 1.0);
-		let rim = pow(sun_dot, 3.5) * (1.0 - density * 0.55) * sun_elev;
-		let day_cloud = atmo.cloud_tint.rgb * (density * 0.14 + 0.88) + atmo.glow_color.rgb * (rim * 0.45);
-		let fire_t = clamp((1.0 - density * 0.65) * 0.75 + pow(azim_raw, 1.8) * 0.45, 0.0, 1.0);
-		let fire_ribbon = mix(atmo.fire_color.rgb, atmo.fire_gold.rgb, fire_t) + atmo.fire_gold.rgb * (rim * 0.85);
-		let lit_cloud = mix(day_cloud, fire_ribbon, fire_strength);
-		let dark_cloud = mix(atmo.sky_mid.rgb * 0.58, vec3<f32>(0.16, 0.20, 0.28), 0.58);
-		let cloud = mix(lit_cloud, dark_cloud, cloud_darkness);
-		col = mix(col, cloud, coverage * mix(0.72, 0.90, cloud_cover));
+		if (anime_mode) {
+			// Poster-color 1980s OVA Sky Palette: vibrant cobalt-cerulean summer sky by day,
+			// rich ultramarine-violet -> rose-magenta -> apricot-gold at sunset/blue hour, deep indigo at night!
+			let brush_grain = sky_noise(in.ndc * vec2<f32>(52.0, 14.0) + vec2<f32>(in.ndc.y * 18.0, 0.0)) - 0.5;
+			let night_sky_t = clamp(atmo.fog_color.w / 1.25, 0.0, 1.0);
+			let day_sky_w = clamp(1.0 - night_sky_t - afterglow * 0.72, 0.0, 1.0);
 
-		if (fire_strength > 0.05) {
-			let fg_uv = (rd.xz / (up + 0.14)) * 0.34 + vec2<f32>(-4.2, 5.8) + wind_drift * 1.35;
-			let fg_noise = sky_fbm(fg_uv * vec2<f32>(0.75, 1.65));
-			let fg_mask = smoothstep(0.57, 0.69, fg_noise) * smoothstep(0.015, 0.08, up) * (1.0 - smoothstep(0.32, 0.62, up));
-			let fg_rim = smoothstep(0.56, 0.62, fg_noise) * (1.0 - smoothstep(0.62, 0.70, fg_noise));
-			let fg_col = mix(atmo.cloud_shadow.rgb, atmo.fire_color.rgb, fg_rim * 0.55);
-			col = mix(col, fg_col, fg_mask * fire_strength * 0.82);
+			let ova_day_zen = vec3<f32>(0.026, 0.155, 0.640);
+			let ova_day_mid = vec3<f32>(0.075, 0.360, 0.880);
+			let ova_day_hor = vec3<f32>(0.340, 0.680, 0.980);
+			var ova_day = mix(ova_day_hor, ova_day_mid, smoothstep(0.0, 0.32, h_curve));
+			ova_day = mix(ova_day, ova_day_zen, smoothstep(0.24, 0.90, h_curve));
+			col = mix(col, ova_day, day_sky_w * (1.0 - cloud_darkness * 0.75) * 0.82);
+
+			// Dusk / Blue-Hour / Night cobalt-violet enrichment
+			let dusk_violet = mix(vec3<f32>(0.18, 0.10, 0.42), vec3<f32>(0.03, 0.06, 0.20), smoothstep(0.15, 0.85, h_curve));
+			col = col + dusk_violet * (afterglow * 0.34 + night_sky_t * 0.22);
+			col = col * (1.0 + brush_grain * 0.042);
+
+			// Towering 3-Tone Hand-Painted Gouache Cumulus (積乱雲) + 2-Tone Horizontal Stratus Ribbons
+			let wind_drift = vec2<f32>(atmo.hemi_sky.w * 0.0028, atmo.hemi_sky.w * 0.0010);
+			let az = atan2(rd.x, -rd.z);
+			// Spherical dome coordinates so towering cumulus heads billow cleanly above buildings & horizon!
+			let dome_uv = vec2<f32>(az * 1.85, up * 3.2) + wind_drift;
+			let dome_macro = sky_fbm(dome_uv * vec2<f32>(1.15, 1.05) + vec2<f32>(4.1, 1.7));
+			let dome_puff = sky_fbm(dome_uv * vec2<f32>(2.85, 2.40) + vec2<f32>(9.3, -2.4));
+			let height_env = smoothstep(0.008, 0.055, up) * (1.0 - smoothstep(0.16, 0.48, up) * 0.72);
+			let shape = (dome_macro * 0.68 + dome_puff * 0.32) * (0.62 + 0.56 * height_env);
+			let c_thresh = mix(0.455, 0.340, cloud_cover);
+
+			// Crisp gouache brush silhouette instead of blurry Perlin fog
+			let sil = smoothstep(c_thresh, c_thresh + 0.024, shape) * smoothstep(0.008, 0.045, up);
+			cloud_coverage = sil;
+
+			// 3 discrete gouache paint tones: bright cream-white/gold sunlit top, periwinkle mid, cerulean-violet base
+			let light_bias = (dome_puff - 0.45) * 0.22 + up * 0.34 + sun_dot * 0.14;
+			let top_light = smoothstep(c_thresh + 0.015, c_thresh + 0.065, shape + light_bias);
+			let under_shade = 1.0 - smoothstep(c_thresh + 0.030, c_thresh + 0.105, shape + up * 0.22);
+
+			let c_lit_day = mix(vec3<f32>(1.10, 1.07, 1.02), atmo.fire_gold.rgb * 1.24 + vec3<f32>(0.18, 0.08, 0.02), fire_strength);
+			let c_mid_day = mix(vec3<f32>(0.68, 0.80, 0.98), mix(atmo.fire_color.rgb, atmo.rose_color.rgb, 0.48), fire_strength);
+			let c_shd_day = mix(vec3<f32>(0.32, 0.49, 0.84), vec3<f32>(0.26, 0.20, 0.54), fire_strength);
+
+			let c_lit = mix(c_lit_day, vec3<f32>(0.22, 0.30, 0.56), night_sky_t * 0.86);
+			let c_mid = mix(c_mid_day, vec3<f32>(0.12, 0.18, 0.40), night_sky_t * 0.88);
+			let c_shd = mix(c_shd_day, vec3<f32>(0.06, 0.10, 0.26), night_sky_t * 0.90);
+
+			let tone_mid_lit = mix(c_mid, c_lit, smoothstep(0.38, 0.54, top_light));
+			let gouache_cloud = mix(tone_mid_lit, c_shd, smoothstep(0.46, 0.62, under_shade));
+			let overcast_cloud = mix(gouache_cloud, vec3<f32>(0.20, 0.25, 0.40), cloud_darkness * 0.74);
+			col = mix(col, overcast_cloud, sil * 0.96);
+
+			// Low horizontal 2-tone stratus ribbons near the horizon (すじ雲)
+			let strat_n = sky_fbm(vec2<f32>(az * 4.2 + wind_drift.x * 1.4, up * 34.0) + vec2<f32>(1.4, 3.2));
+			let strat_band = smoothstep(0.55, 0.585, strat_n) * smoothstep(0.012, 0.042, up) * (1.0 - smoothstep(0.12, 0.24, up));
+			let strat_col = mix(c_mid, c_lit, smoothstep(0.48, 0.62, strat_n + sun_dot * 0.15));
+			col = mix(col, strat_col, strat_band * (1.0 - sil) * 0.82);
+		} else {
+			let wind_drift = vec2<f32>(u_time * 0.006, u_time * 0.0024);
+			let uv = (rd.xz / (up + 0.18)) * 0.46 + vec2<f32>(7.3, 2.1) + wind_drift;
+			let streak = sky_fbm(uv * vec2<f32>(0.55, 2.45));
+			let wisps = sky_fbm(uv * vec2<f32>(1.4, 3.8) + vec2<f32>(3.1, -1.7));
+			let pattern = streak * 0.68 + wisps * 0.32;
+			let threshold = mix(0.60, 0.44, cloud_cover);
+			let coverage = smoothstep(threshold, threshold + 0.16, pattern) * smoothstep(0.012, 0.10, up);
+			cloud_coverage = coverage;
+			let density = clamp((pattern - threshold) / 0.22, 0.0, 1.0);
+			let rim = pow(sun_dot, 3.5) * (1.0 - density * 0.55) * sun_elev;
+			let day_cloud = atmo.cloud_tint.rgb * (density * 0.14 + 0.88) + atmo.glow_color.rgb * (rim * 0.45);
+			let fire_t = clamp((1.0 - density * 0.65) * 0.75 + pow(azim_raw, 1.8) * 0.45, 0.0, 1.0);
+			let fire_ribbon = mix(atmo.fire_color.rgb, atmo.fire_gold.rgb, fire_t) + atmo.fire_gold.rgb * (rim * 0.85);
+			let lit_cloud = mix(day_cloud, fire_ribbon, fire_strength);
+			let dark_cloud = mix(atmo.sky_mid.rgb * 0.58, vec3<f32>(0.16, 0.20, 0.28), 0.58);
+			let cloud = mix(lit_cloud, dark_cloud, cloud_darkness);
+			col = mix(col, cloud, coverage * mix(0.72, 0.90, cloud_cover));
+
+			if (fire_strength > 0.05) {
+				let fg_uv = (rd.xz / (up + 0.14)) * 0.34 + vec2<f32>(-4.2, 5.8) + wind_drift * 1.35;
+				let fg_noise = sky_fbm(fg_uv * vec2<f32>(0.75, 1.65));
+				let fg_mask = smoothstep(0.57, 0.69, fg_noise) * smoothstep(0.015, 0.08, up) * (1.0 - smoothstep(0.32, 0.62, up));
+				let fg_rim = smoothstep(0.56, 0.62, fg_noise) * (1.0 - smoothstep(0.62, 0.70, fg_noise));
+				let fg_col = mix(atmo.cloud_shadow.rgb, atmo.fire_color.rgb, fg_rim * 0.55);
+				col = mix(col, fg_col, fg_mask * fire_strength * 0.82);
+			}
 		}
 	}
 
@@ -692,6 +759,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 		col = col + atmo.sun_color.rgb * (shafts * tyndall * 0.58);
 	}
 
+	if (anime_mode) {
+		let x = max(col * atmo.params.z, vec3<f32>(0.0));
+		let mapped_a = (x * (1.0 + x * 0.18)) / (1.0 + x * 0.88);
+		let srgb_a = pow(clamp(mapped_a, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+		return vec4<f32>(srgb_a, 1.0);
+	}
 	let mapped = aces_tonemap(col * atmo.params.z);
 	let srgb = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
 	return vec4<f32>(srgb, 1.0);
@@ -758,7 +831,8 @@ fn fs_rain(in: RainOut) -> @location(0) vec4<f32> {
 		discard;
 	}
 	let uv = in.ndc * 0.5 + 0.5;
-	let t = atmo.hemi_sky.w;
+	let anime_rain = atmo.hemi_ground.w > 0.5;
+	let t = select(atmo.hemi_sky.w, atmo.rose_color.w, anime_rain);
 	var streak = 0.0;
 	streak = streak + rain_layer(uv, t, 128.0, 8.5, 5.4, 0.048, 1.0) * 0.48;
 	streak = streak + rain_layer(uv, t, 210.0, 12.5, 6.9, 0.058, 13.0) * 0.36;
@@ -906,11 +980,11 @@ func (s *SkyDome) Valid() bool {
 }
 
 // Update writes the evaluated atmosphere and camera basis into the GPU uniform buffer.
-func (s *SkyDome) Update(dev *gpu.Device, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool, rainAmount, rainTime float32) {
+func (s *SkyDome) Update(dev *gpu.Device, state AtmosphereState, cam scene3d.Camera, aspect, fogNear, fogFar, exposure float32, fogEnabled bool, rainAmount, rainTime float32, animeMode ...bool) {
 	if s == nil || dev == nil || !s.buf.Valid() {
 		return
 	}
-	data := EncodeAtmosphereUniform(s.scratch[:], state, cam, aspect, fogNear, fogFar, exposure, fogEnabled, rainAmount, rainTime)
+	data := EncodeAtmosphereUniform(s.scratch[:], state, cam, aspect, fogNear, fogFar, exposure, fogEnabled, rainAmount, rainTime, animeMode...)
 	dev.WriteBuffer(s.buf, 0, data)
 }
 

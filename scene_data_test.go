@@ -860,3 +860,108 @@ func TestRenderSceneScreenshots(t *testing.T) {
 	}
 }
 
+func TestRenderAnimeModeShowcase(t *testing.T) {
+	outDir := os.Getenv("STREET_ANIME_DIR")
+	if outDir == "" {
+		t.Skip("set STREET_ANIME_DIR to render 80s Gouache + Cel-Anime showcase screenshots")
+	}
+	sc, err := loadStreetProcedural(defaultStreamScriptPath, defaultTowerGLBPath, defaultSceneJSONPath)
+	if err != nil {
+		t.Fatalf("loadStreetProcedural: %v", err)
+	}
+
+	const w, h = 1280, 800
+	surf := newOffscreenTestSurface(w, h)
+	defer surf.closeFn()
+	dev := surf.dev
+
+	var r Renderer
+	if err := r.SetupCore(nil, dev); err != nil {
+		t.Fatalf("SetupCore: %v", err)
+	}
+	r.AttachScene(sc)
+	for {
+		_, done := r.StepUpload(512)
+		if done {
+			break
+		}
+	}
+	r.AnimeMode = true
+
+	aspect := float32(w) / float32(h)
+	shots := []struct {
+		name string
+		hour float64
+		rain bool
+		pos  math3d.Vec3
+		tgt  math3d.Vec3
+		fov  float32
+	}{
+		{
+			name: "anime_01_shotengai_day.png",
+			hour: 14.50,
+			pos:  math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0},
+			tgt:  math3d.Vec3{X: -2.2, Y: 25.5, Z: 352.0},
+			fov:  52,
+		},
+		{
+			name: "anime_02_hilltop_sunset.png",
+			hour: 17.50,
+			pos:  math3d.Vec3{X: 14.2, Y: 51.15, Z: 556.0},
+			tgt:  math3d.Vec3{X: 0.0, Y: 72.0, Z: 60.0},
+			fov:  45,
+		},
+		{
+			name: "anime_03_highrise_blue_hour.png",
+			hour: 18.75,
+			pos:  math3d.Vec3{X: -184.0, Y: 65.0, Z: 168.6},
+			tgt:  math3d.Vec3{X: -268.0, Y: 54.0, Z: -1.5},
+			fov:  50,
+		},
+		{
+			name: "anime_04_shotengai_rain_night.png",
+			hour: 21.50,
+			rain: true,
+			pos:  math3d.Vec3{X: 5.2, Y: 30.3, Z: 422.0},
+			tgt:  math3d.Vec3{X: -2.2, Y: 25.5, Z: 352.0},
+			fov:  52,
+		},
+	}
+
+	_ = os.MkdirAll(outDir, 0o755)
+	for _, sh := range shots {
+		exp := float32(SampleAtmosphere(sh.hour).Exposure)
+		cam := scene3d.Camera{
+			Pos:        sh.pos,
+			Projection: scene3d.PerspectiveProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+		}
+		cam.LookAt(sh.tgt, math3d.Vec3{X: 0, Y: 1, Z: 0})
+
+		for pass := 0; pass < 2; pass++ {
+			frame := dev.BeginFrame(time.Now())
+			r.Draw(frame, cam, sh.hour, exp, true, surf.hw, surf.hw, sh.rain)
+			frame.Submit()
+			dev.EndFrame(frame)
+			surf.waitIdle()
+			if err := surf.lastErr(); err != nil {
+				t.Fatalf("render %s GPU error: %v", sh.name, err)
+			}
+		}
+		img, err := surf.readImg()
+		if err != nil {
+			t.Fatalf("read %s image: %v", sh.name, err)
+		}
+		p := filepath.Join(outDir, sh.name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create %s: %v", p, err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", p, err)
+		}
+		_ = f.Close()
+		t.Logf("wrote %s (%dx%d, hw=%v)", p, img.Bounds().Dx(), img.Bounds().Dy(), surf.hw)
+	}
+}
+
