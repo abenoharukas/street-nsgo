@@ -29,6 +29,9 @@ const (
 	walkEyeHeight        = 1.7
 	walkMoveSpeed        = 12.0
 	flyMoveSpeed         = 24.0
+	flyAltStep           = 50.0 // meters AGL per +0.5x speed boost (50 m -> 1.5x, 100 m -> 2.0x, 300 m -> 4.0x)
+	flyAltGain           = 0.5
+	flyMaxMult           = 5.0 // cap at 5x (120 m/s) at 400 m+ AGL
 	jumpInitSpeed        = 6.8
 	walkGravity          = 18.0
 	moveHorizAccel       = 14.0
@@ -36,7 +39,7 @@ const (
 	pitchLimitRad        = math.Pi/2 - 0.08
 	spaceDoubleTapWindow = 400 * time.Millisecond
 	camNearPlane         = 1.2
-	camFarPlane          = 3500.0
+	camFarPlane          = 16000.0
 )
 
 // flyCamera implements the Web-parity Minecraft-style first-person controller:
@@ -155,9 +158,13 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 	rightX, rightZ := cy, -sy
 	mx := fwdX*ahead + rightX*side
 	mz := fwdZ*ahead + rightZ*side
+	altMult := 1.0
 	speed := float64(walkMoveSpeed)
 	if c.flying {
-		speed = float64(flyMoveSpeed)
+		curGroundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
+		agl := math.Max(0, float64(c.pos.Y-curGroundY))
+		altMult = math.Min(flyMaxMult, 1.0+(agl/flyAltStep)*flyAltGain)
+		speed = float64(flyMoveSpeed) * altMult
 	}
 	if mLen := math.Hypot(mx, mz); mLen > 1e-6 {
 		mx = mx / mLen * speed
@@ -177,12 +184,13 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 		if shiftHeld || descendAlias {
 			climb -= 1.0
 		}
+		flyVertSpeed := float64(flyMoveSpeed) * (1.0 + (altMult-1.0)*0.65)
 		vAccel := flyCoastAccel
 		if climb != 0 {
 			vAccel = moveHorizAccel
 		}
 		vBlend := math.Min(1.0, vAccel*dt)
-		c.vel.Y += float32((climb*flyMoveSpeed - float64(c.vel.Y)) * vBlend)
+		c.vel.Y += float32((climb*flyVertSpeed - float64(c.vel.Y)) * vBlend)
 		c.pos = c.pos.Add(c.vel.Scale(float32(dt)))
 
 		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
@@ -614,7 +622,7 @@ func Root(cx *core.Scope) core.Node {
 				},
 				Children: []core.Node{
 					core.Text{
-						Content: "Drag: Look  ·  WASD: Walk/Fly  ·  Space: Jump  ·  2×Space: Fly  ·  C/9: 80s Cel/PBR  ·  1/2/0/8: Views  ·  3-7: Time",
+						Content: "Drag: Look  ·  WASD: Walk/Fly  ·  Space: Jump  ·  2×Space: Fly (Hold Space/E: Up · Shift/Q: Down)  ·  C/9: 80s Cel/PBR  ·  1/2/0/8: Views  ·  3-7: Time",
 						Style:   core.Style{FontSize: 11, Color: textMuted},
 					},
 				},

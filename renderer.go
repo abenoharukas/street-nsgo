@@ -1778,7 +1778,7 @@ func isWetGroundMaterial(nameLower string) bool {
 }
 
 func isWetCoatSurface(nameLower string) bool {
-	if strings.Contains(nameLower, "grass") || strings.Contains(nameLower, "lawn") || strings.Contains(nameLower, "road_paint") {
+	if strings.HasPrefix(nameLower, "distant_") || strings.Contains(nameLower, "grass") || strings.Contains(nameLower, "lawn") || strings.Contains(nameLower, "road_paint") {
 		return false
 	}
 	for _, kw := range []string{"promenade_paver", "road", "lane", "asphalt", "sidewalk", "plaza", "lot_pad"} {
@@ -1896,7 +1896,22 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			animeKind := classifyAnimeMaterialKind(sm.Name, isTowerMat, isWetMat)
 			customTag = customTag + float32(animeKind)*8.0
 		}
-		if r.scene.HighriseInstEnd > r.scene.HighriseInstStart && mid >= r.scene.HighriseMatStart {
+		if !isTowerMat {
+			nl := strings.ToLower(sm.Name)
+			switch {
+			case nl == "road_tomare":
+				depthLayer = 2.0
+			case nl == "distant_road_asphalt" ||
+				strings.HasPrefix(nl, "distant_win_") ||
+				nl == "road_paint" || nl == "tactile_yellow" ||
+				nl == "ditch_slab" || nl == "drain_grate" || nl == "manhole_cover":
+				depthLayer = 1.0
+			case nl == "distant_urban_ground" || nl == "lot_pad" || nl == "asphalt_apron":
+				depthLayer = 0.5
+			case nl == "plaza_lawn" || nl == "plaza" || nl == "plaza_border" || nl == "park_grass":
+				depthLayer = 0.25
+			}
+		} else if r.scene.HighriseInstEnd > r.scene.HighriseInstStart && mid >= r.scene.HighriseMatStart {
 			// Deterministic depth-layer priority for coplanar Highrise architectural shells via engine StaticPaletteSlot.DepthLayer:
 			// LouvreMetal & recessed Emissive_* lamp fixtures (+2) > Spandrel cladding & planter foliage (+1) > Concrete structure (0).
 			_, isEmissiveFixture := classifyEmissiveMaterial(sm.Name)
@@ -1998,8 +2013,21 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			var cellX, cellZ float32
 			if !isTower {
 				wmin, wmax := transformAABB(inst.World, p.LocalMin, p.LocalMax)
-				if wmin.X < -480.0 || wmax.X > 480.0 || wmin.Z < -220.0 || wmax.Z > 720.0 {
-					cellX, cellZ = 12000.0, 12000.0
+				spanX := wmax.X - wmin.X
+				spanZ := wmax.Z - wmin.Z
+				nl := ""
+				if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
+					nl = strings.ToLower(r.scene.Materials[p.MaterialID].Name)
+				}
+				if spanX > 800.0 || spanZ > 800.0 || wmin.X < -2400.0 || wmax.X > 2400.0 || wmin.Z < -2400.0 || wmax.Z > 2400.0 {
+					cellX, cellZ = 24000.0, 24000.0
+					flags |= render3d.StaticFlagPinned
+				} else if wmin.X < -620.0 || wmax.X > 620.0 || wmin.Z < -740.0 || wmax.Z > 720.0 {
+					cellX, cellZ = 360.0, 360.0
+					flags |= render3d.StaticFlagSkipOcclusion
+				} else if strings.HasPrefix(nl, "distant_") {
+					cellX, cellZ = 180.0, 180.0
+					flags |= render3d.StaticFlagSkipOcclusion
 				} else {
 					switch cat {
 					case streetCatFlower:
@@ -2346,6 +2374,9 @@ func extractStreetEmissiveNodes(sc *streetScene, streetInsts []streetInstance, c
 // materialCastsShadow filters out dense offline-RT foliage/flowers, flat ground/road planes,
 // and tiny vehicle sub-meshes that add >21M triangles to shadow cascades without meaningful shadow contribution.
 func materialCastsShadow(nameLower string) bool {
+	if strings.HasPrefix(nameLower, "distant_") {
+		return false
+	}
 	for _, kw := range []string{
 		"flower", "foliage", "hedge", "grass", "leaf", "tree_trunk",
 		"road", "asphalt", "sidewalk", "paver", "ground", "plaza", "lane", "lot_pad", "tactile", "curb",
@@ -2464,7 +2495,7 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 					continue
 				}
 				nl := strings.ToLower(mat.Name)
-				if !isTower && (isWetCoatSurface(nl) || strings.Contains(nl, "road_paint") || strings.Contains(nl, "tactile") || strings.Contains(nl, "ground") || strings.Contains(nl, "terrain") || strings.Contains(nl, "drain_grate")) {
+				if !isTower && (strings.HasPrefix(nl, "distant_") || isWetCoatSurface(nl) || strings.Contains(nl, "road_paint") || strings.Contains(nl, "tactile") || strings.Contains(nl, "ground") || strings.Contains(nl, "terrain") || strings.Contains(nl, "drain_grate")) {
 					continue
 				}
 				if strings.Contains(nl, "flower") || strings.Contains(nl, "foliage") || strings.Contains(nl, "hedge") || strings.Contains(nl, "kei_car") || strings.Contains(nl, "car_") {
@@ -2546,6 +2577,9 @@ func (r *Renderer) buildSSRDepthCells(cellSize float32) {
 // while excluding glass, windows, foliage, fences, signs, vehicles, and ground planes so occlusion culling
 // never falsely hides visible shop interiors or street details.
 func materialIsOccluder(nameLower string) bool {
+	if strings.HasPrefix(nameLower, "distant_") {
+		return false
+	}
 	for _, kw := range []string{
 		"glass", "window", "halo", "glow",
 		"flower", "foliage", "hedge", "grass", "leaf",
@@ -3165,7 +3199,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		}
 		farZ := cam.Projection.Far
 		if farZ <= nearZ {
-			farZ = 3500.0
+			farZ = camFarPlane
 		}
 		time12 := float32(math.Floor(float64(rainTime)*12.0) / 12.0)
 		nightT := clamp01(atmo.NightGlow / 1.25)

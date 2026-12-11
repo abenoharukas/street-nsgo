@@ -1491,6 +1491,10 @@ func isStorefrontGlassMaterial(mat streetMaterial) bool {
 
 func classifyStreetLightMaterial(mat streetMaterial) (kind uint8, col math3d.Vec3, ok bool) {
 	nl := strings.ToLower(mat.Name)
+	// Distant low-poly sprawl windows & lamp dots glow emissively without consuming near-camera 3D point-light slots.
+	if strings.HasPrefix(nl, "distant_") {
+		return 0, math3d.Vec3{}, false
+	}
 	// Skip additive fake halo decals and unlit dark glass.
 	if strings.Contains(nl, "halo") || (mat.AlphaMode == "BLEND" && strings.Contains(nl, "glow")) {
 		return 0, math3d.Vec3{}, false
@@ -2763,6 +2767,9 @@ func isVoxelOccluderMaterial(mat streetMaterial) bool {
 		return false
 	}
 	nl := strings.ToLower(mat.Name)
+	if strings.HasPrefix(nl, "distant_") {
+		return false
+	}
 	if strings.Contains(nl, "foliage") || strings.Contains(nl, "leaf") ||
 		strings.Contains(nl, "tree") || strings.Contains(nl, "shrub") ||
 		strings.Contains(nl, "hedge") || strings.Contains(nl, "flower") ||

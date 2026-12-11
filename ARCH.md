@@ -9,41 +9,49 @@
 | 文件 | 职责 |
 | :--- | :--- |
 | [main.go](file:///Users/raku/repos/others/street-nsgo/main.go) | 窗口、输入控制（Walk/Fly 相机、1/2/0 机位、3–7 时间快捷键）、UI 面板与主循环调度 |
-| [scene_data.go](file:///Users/raku/repos/others/street-nsgo/scene_data.go) | 程序化街道流（`--hide-plots` 地块避让）与 `.optimized.glb`（`EXT_meshopt_compression` + `KHR_mesh_quantization`）场景解析、材质预处理、Highrise 菱格斜梁世界空间去共面、`DetailTier` 提取 |
-| [renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go) | GPU 资源初始化、分帧贴图上传、64MB 静态合批（`StaticMegaBatch`）、`vs_main` 屏幕不变 NDC 深度分层、Hi-Z 遮挡剔除、CSM 阴影、湿路面 SSR、前向 PBR 绘制、`Emissive_Realtime_*` 灯具 3D 光源提取与 `PostStack3D` 后处理 |
+| [scene_data.go](file:///Users/raku/repos/others/street-nsgo/scene_data.go) | 程序化街道流（`--hide-plots` 地块避让、逐实例调色板与发光校准）与 `.optimized.glb`（`EXT_meshopt_compression` + `KHR_mesh_quantization`）场景解析、材质预处理、Highrise 菱格斜梁世界空间去共面、`DetailTier` 提取 |
+| [renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go) | GPU 资源初始化、分帧贴图上传、三级空间分块静态合批（`StaticMegaBatch`）、`vs_main` 屏幕不变 NDC 深度分层、Hi-Z 遮挡剔除、CSM 阴影、湿路面 SSR、前向 PBR / 80s Cel 绘制、`Emissive_Realtime_*` 灯具 3D 光源提取与 `PostStack3D` 后处理 |
 | [sky_atmosphere.go](file:///Users/raku/repos/others/street-nsgo/sky_atmosphere.go) | 24 小时气象关键帧、蓝调/月光主光与晚霞方向计算、静态 PMREM 等价漫反射环境光（`eval_hemisphere_ibl`）、程序化天空盒与 `ACESFilmicToneMapping` |
 | [atmosphere.go](file:///Users/raku/repos/others/street-nsgo/atmosphere.go) | 统一 `Emissive_<Baked\|Realtime>_*` 材质分类路由、The Stack 64 路 `Baked` 分组电路（`stackLightSystem`）、Highrise House 混合照明系统（`highriseLightSystem`）、全镇 + 双塔 `Realtime` 1024 盏 3D 光源系统（`streetLightSystem`）以及 1m 3D 体素遮挡网格（`voxelOccSystem`，`600×288×600`） |
+| [anime_style.go](file:///Users/raku/repos/others/street-nsgo/anime_style.go) | 80 年代赛璐珞水粉（Gouache + Cel）渲染分类与发光晕染规则 |
 | [window_parallax.go](file:///Users/raku/repos/others/street-nsgo/window_parallax.go) | 商店街建筑窗户的程序化 3D 视差室内映射 Shader（`StaticPipeCustom2`） |
 | [clock_dial.go](file:///Users/raku/repos/others/street-nsgo/clock_dial.go) | 右上角可拖拽 24 小时表盘 UI 组件 |
-| [scene_data_test.go](file:///Users/raku/repos/others/street-nsgo/scene_data_test.go) | 街道流加载测试与基于 `gpu.NewSoftwareRenderer` 的 Highrise 无头 WGSL 光栅化视觉回归自检 |
+| [scene_data_test.go](file:///Users/raku/repos/others/street-nsgo/scene_data_test.go) | 街道流加载断言（多色村庄民宅调色板、发光校准、全图四线高架铁道跨度）与离屏硬件/软件 WGSL 光栅化视觉回归自检 |
 
 ---
 
 ## 2. 一帧是怎么渲染出来的（Step-by-Step）
 
 ### 阶段 A：启动期场景加载与静态合批（一次性 / 分帧）
-1. **程序化街道流地块避让与双主体建筑加载**（[scene_data.go](file:///Users/raku/repos/others/street-nsgo/scene_data.go)）
+1. **程序化街道流地块避让、实例着色与双主体建筑加载**（[scene_data.go](file:///Users/raku/repos/others/street-nsgo/scene_data.go)）
    - 默认优先加载 `model_viewer/assets/the_stack.optimized.glb` 与 `highrise_house.optimized.glb`（由 `nsgo-game/pkg/gltf` 原生解码 `EXT_meshopt_compression` 与 `KHR_mesh_quantization`，缺失时自动回退至 `works/*/out/*.glb`）。
-   - 调用 `export_street_stream.mjs` 生成程序化城镇时，若存在 `Highrise House`（默认放置在 Plot A2：`(-264.3, 0.14, -1.5)`，`yaw = π`），自动传入 `--hide-plots 1` 隐藏该地块的低模占位街区 `plotFillers.get(1)`（独立缓存为 `street_stream_hr_v1.nstr`），与 Web 版 `reservedPlots` 保持一致，避免低模建筑穿插进裙楼。
-   - 按实例区间严格切分三套子场景：商店街（`[0, TowerInstStart)`）、The Stack（`[TowerInstStart, TowerInstEnd)`）与 Highrise House（`[HighriseInstStart, HighriseInstEnd)`）。
+   - 调用 `export_street_stream.mjs` 生成程序化城镇时：
+     - 若存在 `Highrise House`（默认放置在 Plot A2：`(-264.3, 0.14, -1.5)`，`yaw = π`），自动传入 `--hide-plots 1` 隐藏该地块的低模占位街区 `plotFillers.get(1)`（缓存升级为 `street_stream_v2.nstr` / `street_stream_hr_v2.nstr`，同时校验 `offline_emissive.json` 与 `.glb` 修改时间），与 Web 版 `reservedPlots` 保持一致；
+     - 完整保留 `InstancedMesh.instanceColor` 逐实例调色板（`distant_proxy_body#<hex>` 12 色当代日本住宅外墙、`distant_proxy_roof#<hex>` 8 色五类坡屋顶/平屋顶），以及四面错落窗户（`distant_win_dark/warm/cool`）、街灯亮点（`distant_street_lamp`）、拓扑连通灰色干道网（`distant_road_asphalt` / `distant_urban_ground`）与 `z = 124` 全图贯穿 `±11,800m` 四线高架铁道及 `スタック前駅`；
+     - 对 `offline_emissive.json` 中显式标定为 `0.0` 的非背光木质招牌（如 `shop_fascia_0, 3, 8, 12, 31`）保持夜间零自发光，仅点亮真实发光窗户、灯箱与街灯。
+   - 按实例区间严格切分三套子场景：商店街与外围城镇（`[0, TowerInstStart)`）、The Stack（`[TowerInstStart, TowerInstEnd)`）与 Highrise House（`[HighriseInstStart, HighriseInstEnd)`）。
    - 解析节点 `DetailTier`（0–3 级细节），并对 `window_lit*` 材质把白天 `BaseColor` 压暗为深色反光玻璃（`Roughness = 0.08, Metallic = 0.12`），避免白天出现贴图自带的假亮色。
 2. **分帧上传贴图与 Mipmap 生成**（[renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L1595-L1636)）
    - `StepUpload` 每帧按预算将 CPU 图像上传到 GPU，所有贴图均开启 `Mipmaps: true` 并按材质用途区分 `SRGB` / 线性空间（法线、金属粗糙度走线性）。
-3. **材质调色板与 `StaticMegaBatch` 合批**（[renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L1775-L1915)）
+3. **材质调色板与三级空间分块 `StaticMegaBatch` 合批**（[renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L1775-L1945)）
    - 材质参数写入 `paletteSlots`：
-     - `CustomTag`（`pbr_params.w`）：商店街湿滑地面标记（`1.0`）或窗户 3D 视差模式（`1..5`）；
-     - `DepthLayer`（引擎 `render3d.StaticPaletteSlot.DepthLayer`）：Highrise House 跨材质建筑外壳的屏幕不变 NDC 深度层级（`+2.0` / `+1.0` / `0.0`，详见第 6 节）。
-   - 所有静态图元合并进 `render3d.StaticMegaBatch`，按渲染状态拆分为不同管线桶（`Pipeline Bucket`）：
+     - `CustomTag`（`pbr_params.w`）：商店街湿滑地面标记（`1.0`，自动排除 `distant_*` 远景网格）或窗户 3D 视差模式（`1..5`）；
+     - `DepthLayer`（引擎 `render3d.StaticPaletteSlot.DepthLayer`）：同时覆盖 Highrise House 跨材质建筑外壳（`+2.0` / `+1.0` / `0.0`）以及城镇道路标线、连通灰色干道、站台盲道、院落基座与村庄四面贴墙窗户的屏幕不变 NDC 深度层级（详见第 6 节）。
+   - 配合 `camFarPlane = 16000m` 远裁剪面，所有静态图元按空间跨度分三级网格合并进 `render3d.StaticMegaBatch`（无贴图不透明材质在同一空间格内通过逐顶点 `mat_id` 合并为 **1 次 Draw Call**）：
+     - 全图跨度构件（`ground`、`distant_road_network`、`z = 124` `±11,800m` 四线高架箱梁与远端桥墩）：`24000×24000m` 常驻块（`StaticFlagPinned`），旋转视角时地平线与铁道永不闪断；
+     - 外围 `±2,280m` 村庄蔓延区：`360×360m` 视锥分块（`StaticFlagSkipOcclusion`）；
+     - 核心区空地填充街区（`distant_*`）采用 `180×180m` 分块，核心商店街与双塔保持 `64×64m` 精细 Hi-Z 遮挡分块。
+   - 按渲染状态拆分为不同管线桶（`Pipeline Bucket`）：
      - `StaticPipeOpaque` / `StaticPipeDoubleSided` / `StaticPipeAlphaMask`：常规不透明与镂空建筑/地面/植被
      - `StaticPipeCustom0`（`lanternPipe`）：灯笼/提灯和纸透光 Shader
      - `StaticPipeCustom1`（`lampPipe`）：球形街灯及花园立杆路灯（`Emissive_Realtime_Warm_Garden*`）HDR 辉光 Shader
      - `StaticPipeCustom2`（`windowPipe`）：窗户 3D 视差室内映射 Shader
      - `StaticPipeAlphaBlend` / `StaticPipeAdditive`：大楼玻璃幕墙、光晕等半透明物体
 4. **空间加速结构与 `Baked` / `Realtime` 光源构建**
-   - 64m 合并阴影网格（`StaticShadowGrid`）、48m 湿路面 SSR 深度网格（`ssrDepthCells`）、64m 软件 Hi-Z 遮挡体（`occluders`）、1m 分辨率 3D 体素遮挡网格（`voxelOccSystem`，`X ∈ [-460, 140)` 共 `600×288×600` 位图，约 12.4 MB，完整覆盖商店街、The Stack 与 Highrise House 东西双塔，且自动排除 `Emissive_*` 灯具网格避免自遮挡）。
+   - 64m 合并阴影网格（`StaticShadowGrid`）、48m 湿路面 SSR 深度网格（`ssrDepthCells`）、64m 软件 Hi-Z 遮挡体（`occluders`）、1m 分辨率 3D 体素遮挡网格（`voxelOccSystem`，`X ∈ [-460, 140)` 共 `600×288×600` 位图，约 12.4 MB，完整覆盖商店街、The Stack 与 Highrise House 东西双塔，且自动排除 `Emissive_*` 灯具与 `distant_*` 远景代理网格）。
    - 按统一材质命名契约 `Emissive_<Baked|Realtime>_*` 自动分流：
      - `Baked` 材质进入 The Stack 64 层 Y-Slice 室内电路（`stackLightSystem`）与 Highrise House `64×128` 房间光照贴图 / 裙楼商场暖光（`highriseLightSystem`）；
-     - `Realtime` 材质（如花园立杆灯与花坛灯环 `Emissive_Realtime_Warm_Garden*`、拱廊嵌入灯 `Emissive_Realtime_*_Arcade*`）与商店街发光体一并经 `render3d.ExtractEmissiveClusterLights` 自动聚类为真实 3D 点光源，注入全镇 128 段 Z-Slice 3D 光源系统（`streetLightSystem`）。
+     - `Realtime` 材质（如花园立杆灯与花坛灯环 `Emissive_Realtime_Warm_Garden*`、拱廊嵌入灯 `Emissive_Realtime_*_Arcade*`）与商店街近景发光体一并经 `render3d.ExtractEmissiveClusterLights` 自动聚类为真实 3D 点光源，注入全镇 128 段 Z-Slice 3D 光源系统（`streetLightSystem`）；外围数千扇 `distant_win_*` 与 `distant_street_lamp` 仅走自发光与赛璐珞发光材质桶（`animeKindLuminous`），不挤占近景 1,024 盏 3D 点光配额。
 
 ### 阶段 B：每帧大气与动态光源更新
 1. **24 小时大气与蓝调/月光主光插值**（[sky_atmosphere.go](file:///Users/raku/repos/others/street-nsgo/sky_atmosphere.go)）
@@ -140,24 +148,25 @@ Emissive_<Baked|Realtime>_<Warm|Daylight|Cool>[_<Office|Apt|Mall|Podium|Garden|A
 
 ---
 
-## 6. 共面建筑构件消除 Z-fighting 方案
+## 6. 共面建筑与城镇地表构件消除 Z-fighting 方案
 
-`highrise_house.glb` 中存在两类典型的建筑建模共面结构，若直接送入光栅化会在远近景产生闪烁或明暗条纹：
+`highrise_house.glb` 与 `16km` 远裁剪下的程序化城镇中存在典型的建筑外壳、道路标线、连通灰色干道及远景贴墙窗户共面结构，若直接送入光栅化会在中远景产生闪烁或明暗条纹：
 
-1. **跨材质外壳与结构共面（全楼约 3 万对共面三角形）**
-   - 例如拱廊外皮 `Pilotis_Arcades (Spandrel, Y=26..38)` 与贯通结构柱 `Structure (Concrete, Y=0..200)` 侧面完全共面；裙楼窗框 `Podium_Mullions (LouvreMetal)` 与楼板 `Concrete` 共面。
-   - **为什么不能沿顶点法线推坐标**：原始 GLB 中 `_BOX_FACES` 盒子网格法线朝内，沿 `+normal` 位移反而会把外层石材往里缩、把内部发亮的结构柱露出来；且世界坐标位移在拐角处容易产生裂隙。
-   - **引擎层面的通用根治方案（`render3d.DepthLayerWGSL` + `StaticPaletteSlot.DepthLayer`）**：
-     - 在 [renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L1798-L1816) 中直接使用 `nsgo-game/pkg/render3d` 的材质深度层级 `StaticPaletteSlot.DepthLayer`：`LouvreMetal` 与嵌入灯具设为 `2.0`，`Spandrel` 外皮与花坛绿植设为 `1.0`，`Concrete` 主体结构保持 `0.0`（不再挤占 `CustomTag`）。
-     - 在顶点着色器 `vs_main`（[renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L45-L55)）中调用引擎导出的 `apply_depth_layer(clip, camera.proj, static_palette_depth_layer(entry))`，由引擎根据 `camera.proj` 自动推导透视/正交深度偏导并施加微小的负向 NDC 深度偏置（近处每层上限 `4e-6`，对应 32 位深度缓冲约 `67 ULP`；中景世界深度上限 `10mm`；百米远景下限 `5e-7`，约 `8.4 ULP`）。
-     - **优势**：屏幕投影坐标 `(clip.x / clip.w, clip.y / clip.w)` **零像素偏移**、零裂角、完全不依赖网格法线朝向，近景立柱与百米远景同时彻底消除闪烁。
+1. **跨材质建筑外壳、城镇道路网与远景贴墙窗（`render3d.DepthLayerWGSL` + `StaticPaletteSlot.DepthLayer`）**
+   - 例如 Highrise 拱廊外皮 `Pilotis_Arcades (Spandrel)` 与结构柱 `Concrete` 共面；城镇中 `road_tomare` / `road_paint` 标线、`distant_road_asphalt` 连通灰色干道、`distant_urban_ground` / `lot_pad` 地块基座与 `ground` 地形共面；外围村庄四面贴墙窗户 `distant_win_*` 仅距 `distant_proxy_body#*` 外墙 `20mm` 且横跨 `±2,280m`。
+   - **引擎层面的通用根治方案**：
+     - 在 [renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L1798-L1838) 中统一配置 `StaticPaletteSlot.DepthLayer`：
+       - 双塔材质：`LouvreMetal` 与嵌入灯具设为 `2.0`，`Spandrel` 外皮与花坛绿植设为 `1.0`，`Concrete` 保持 `0.0`；
+       - 城镇与村庄材质：`road_tomare` 设为 `2.0`；`distant_road_asphalt`、`distant_win_*`、`road_paint`、`tactile_yellow`（高架站台盲道）、`ditch_slab`、`drain_grate`、`manhole_cover` 设为 `1.0`；`distant_urban_ground`、`lot_pad`、`asphalt_apron` 设为 `0.5`；`plaza_lawn`、`plaza`、`plaza_border`、`park_grass` 设为 `0.25`。
+     - 在顶点着色器 `vs_main`（[renderer.go](file:///Users/raku/repos/others/street-nsgo/renderer.go#L45-L55)）中调用引擎导出的 `apply_depth_layer(clip, camera.proj, static_palette_depth_layer(entry))`，由引擎根据 `camera.proj` 自动推导透视/正交深度偏导并施加微小的负向 NDC 深度偏置（近处每层上限 `4e-6`，对应 32 位深度缓冲约 `67 ULP`；中景世界深度上限 `10mm`；千米远景下限 `5e-7`，约 `8.4 ULP`）。
+     - **优势**：屏幕投影坐标 `(clip.x / clip.w, clip.y / clip.w)` **零像素偏移**、零裂角、完全不依赖网格法线朝向，即使在 `camFarPlane = 16000m` 俯瞰千米外村庄窗户与灰色干道网也彻底消除闪烁。
 
 2. **同材质交叉斜梁共面（裙楼弧形菱格 `PodiumDiamondWhite`）**
    - 裙楼外侧 `Podium_Diamond_Grid`（82,224 个三角形，全朝外一致绕序）中 `/` 与 `\` 斜向方梁在每个交叉节点处正背面完全共面，且 GLB 默认带有 `doubleSided: true`。
    - 在 [scene_data.go](file:///Users/raku/repos/others/street-nsgo/scene_data.go#L434-L500) 的 `deZFightHighriseScene` 中：
      - 将 `PodiumDiamondWhite` 的 `DoubleSide` 设为 `false`（走背面剔除 `StaticPipeOpaque`），消除远距离 `0.32m` 细梁在 4x MSAA 下的背面渗漏；
      - 将索引网格展开为独立三角形后，先通过 `inst.World` 变换到真实世界米制空间计算最长边斜率与面法线，沿面法线错开 `12mm（±6mm）` 后再经 `invWorld` 变回局部坐标（兼容 `.optimized.glb` 的 `KHR_mesh_quantization` `[-1, 1]` 归一化顶点），彻底消除弧形裙楼菱格的摩尔暗带与节点闪烁。
-   - 同时在 [main.go](file:///Users/raku/repos/others/street-nsgo/main.go#L38-L39) 中采用 `camNearPlane = 1.2m` 配合 `gpu.FormatDepth32Float` 深度缓冲，保证数百米外的中远景深度精度。
+   - 同时在 [main.go](file:///Users/raku/repos/others/street-nsgo/main.go#L38-L39) 中采用 `camNearPlane = 1.2m, camFarPlane = 16000.0m` 配合 `gpu.FormatDepth32Float` 浮点深度缓冲，兼顾近景建筑细节与 `±11.8km` 四线高架铁道地平线。
 
 ---
 
@@ -169,9 +178,12 @@ Emissive_<Baked|Realtime>_<Warm|Daylight|Cool>[_<Office|Apt|Mall|Podium|Garden|A
 # Highrise 双机位快速回归验证（< 2s Metal 离屏）
 STREET_OUT_DIR=/tmp/street_verify go test -v -run TestRenderHighriseVerification .
 
+# 村庄低模民宅（12 色墙体 / 5 类屋顶 / 四面窗 / 灰色干道网）+ z=124 四线高架铁道与车站 PBR/Cel 同步验证
+STREET_SYNC_VERIFY_DIR=/tmp/street_sync go test -v -run TestRenderVillageAndRailwaySync .
+
 # 全场景（商店街 + The Stack + Highrise）5 张 1440×900 4x MSAA + CSM + SSAO + Bloom 展示截图（~7s）
 STREET_SCREENSHOT_DIR=/tmp/street_shots go test -v -run TestRenderSceneScreenshots .
 ```
 
-- 默认 `go test ./...` 会自动跳过离屏截图测试（保持 `< 1s` 快速单测）；
-- 开启环境变量后，在真实 GPU 上完整运行 `Renderer` 的全部 WGSL 着色器与后处理栈，直接验证 `Baked` 分户/分组电路、`Realtime` 花园/拱廊 3D 点光、体素遮挡以及跨材质 `DepthLayer` / 菱格斜梁零 Z-fighting。
+- 默认 `go test ./...` 会自动跳过离屏截图测试，仅校验程序化城镇流加载、多色调色板材质、发光校准与全图铁道跨度断言；
+- 开启环境变量后，在真实 GPU 上完整运行 `Renderer` 的全部 WGSL 着色器与后处理栈，直接验证 `Baked` 分户/分组电路、`Realtime` 花园/拱廊 3D 点光、村庄多色民宅与四线高架铁道同步效果以及跨材质 `DepthLayer` 零 Z-fighting。

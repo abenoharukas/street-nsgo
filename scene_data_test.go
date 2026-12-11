@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,8 +67,73 @@ func TestLoadStreetProcedural(t *testing.T) {
 	if sc.WalkGrid == nil {
 		t.Fatalf("expected WalkGrid to be built")
 	}
-	t.Logf("loaded procedural street + tower in %.2fs: images=%d mats=%d meshes=%d instances=%d (towerStart=%d)",
-		time.Since(t0).Seconds(), len(sc.Images), len(sc.Materials), len(sc.Meshes), len(sc.Instances), sc.TowerInstStart)
+
+	bodyTints := make(map[string]struct{})
+	roofTints := make(map[string]struct{})
+	nonWhiteBody := 0
+	var hasRoadAsphalt, hasUrbanGround bool
+	var winWarmEmis, winCoolEmis, lampEmis float32
+	fascia0Emis := float32(-1)
+	for i := 0; i < sc.TowerMatStart; i++ {
+		m := sc.Materials[i]
+		nl := strings.ToLower(m.Name)
+		switch {
+		case strings.HasPrefix(nl, "distant_proxy_body#"):
+			bodyTints[nl] = struct{}{}
+			if m.PBR.BaseColor.X < 0.96 || m.PBR.BaseColor.Y < 0.96 || m.PBR.BaseColor.Z < 0.96 {
+				nonWhiteBody++
+			}
+		case strings.HasPrefix(nl, "distant_proxy_roof#"):
+			roofTints[nl] = struct{}{}
+		case nl == "distant_road_asphalt":
+			hasRoadAsphalt = true
+		case nl == "distant_urban_ground":
+			hasUrbanGround = true
+		case nl == "distant_win_warm":
+			winWarmEmis = m.PBR.Emissive.LenSq()
+		case nl == "distant_win_cool":
+			winCoolEmis = m.PBR.Emissive.LenSq()
+		case nl == "distant_street_lamp":
+			lampEmis = m.PBR.Emissive.LenSq()
+		case nl == "shop_fascia_0":
+			fascia0Emis = m.PBR.Emissive.LenSq()
+		}
+	}
+	if len(bodyTints) < 10 || nonWhiteBody < 8 {
+		t.Fatalf("expected >=10 tinted distant_proxy_body#* palette materials (got %d, nonWhite=%d)", len(bodyTints), nonWhiteBody)
+	}
+	if len(roofTints) < 6 {
+		t.Fatalf("expected >=6 tinted distant_proxy_roof#* palette materials (got %d)", len(roofTints))
+	}
+	if !hasRoadAsphalt || !hasUrbanGround {
+		t.Fatalf("expected distant_road_asphalt (%v) and distant_urban_ground (%v) materials", hasRoadAsphalt, hasUrbanGround)
+	}
+	if winWarmEmis <= 0.05 || winCoolEmis <= 0.05 || lampEmis <= 0.05 {
+		t.Fatalf("expected calibrated emissive on distant windows/lamps: warm=%.4f cool=%.4f lamp=%.4f",
+			winWarmEmis, winCoolEmis, lampEmis)
+	}
+	if fascia0Emis > 1e-6 {
+		t.Fatalf("expected non-backlit shop_fascia_0 emissive == 0, got %.6f", fascia0Emis)
+	}
+
+	minX := float32(math.MaxFloat32)
+	maxX := float32(-math.MaxFloat32)
+	for i := 0; i < sc.TowerInstStart; i++ {
+		inst := sc.Instances[i]
+		if inst.WorldMin.X < minX {
+			minX = inst.WorldMin.X
+		}
+		if inst.WorldMax.X > maxX {
+			maxX = inst.WorldMax.X
+		}
+	}
+	if minX > -11000 || maxX < 11000 {
+		t.Fatalf("expected full-map railway viaduct & terrain span [<= -11000, >= 11000], got [%.1f, %.1f]", minX, maxX)
+	}
+
+	t.Logf("loaded procedural street + tower in %.2fs: images=%d mats=%d (bodyTints=%d roofTints=%d) meshes=%d instances=%d (towerStart=%d, spanX=[%.0f..%.0f])",
+		time.Since(t0).Seconds(), len(sc.Images), len(sc.Materials), len(bodyTints), len(roofTints),
+		len(sc.Meshes), len(sc.Instances), sc.TowerInstStart, minX, maxX)
 }
 
 func TestRenderHighriseVerification(t *testing.T) {
@@ -1006,6 +1072,117 @@ func TestRenderAnimeModeShowcase(t *testing.T) {
 		img, err := surf.readImg()
 		if err != nil {
 			t.Fatalf("read %s image: %v", sh.name, err)
+		}
+		p := filepath.Join(outDir, sh.name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create %s: %v", p, err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", p, err)
+		}
+		_ = f.Close()
+		t.Logf("wrote %s (%dx%d, hw=%v)", p, img.Bounds().Dx(), img.Bounds().Dy(), surf.hw)
+	}
+}
+
+func TestRenderVillageAndRailwaySync(t *testing.T) {
+	outDir := os.Getenv("STREET_SYNC_VERIFY_DIR")
+	if outDir == "" {
+		t.Skip("set STREET_SYNC_VERIFY_DIR to render village houses & z=124 4-track railway sync verification shots")
+	}
+	sc, err := loadStreetProcedural(defaultStreamScriptPath, defaultTowerGLBPath, defaultSceneJSONPath)
+	if err != nil {
+		t.Fatalf("loadStreetProcedural: %v", err)
+	}
+
+	const w, h = 1280, 800
+	surf := newOffscreenTestSurface(w, h)
+	defer surf.closeFn()
+	dev := surf.dev
+
+	var r Renderer
+	if err := r.SetupCore(nil, dev); err != nil {
+		t.Fatalf("SetupCore: %v", err)
+	}
+	r.AttachScene(sc)
+	for {
+		_, done := r.StepUpload(512)
+		if done {
+			break
+		}
+	}
+
+	aspect := float32(w) / float32(h)
+	shots := []struct {
+		name  string
+		hour  float64
+		anime bool
+		pos   math3d.Vec3
+		tgt   math3d.Vec3
+		fov   float32
+	}{
+		{
+			name:  "sync_01_village_plot_filler_day_pbr.png",
+			hour:  13.50,
+			anime: false,
+			pos:   math3d.Vec3{X: 225.0, Y: 72.0, Z: 112.0},
+			tgt:   math3d.Vec3{X: 430.0, Y: 10.0, Z: -45.0},
+			fov:   50,
+		},
+		{
+			name:  "sync_02_railway_4track_z124_day_cel.png",
+			hour:  14.50,
+			anime: true,
+			pos:   math3d.Vec3{X: -145.0, Y: 38.0, Z: 196.0},
+			tgt:   math3d.Vec3{X: 35.0, Y: 10.5, Z: 124.0},
+			fov:   50,
+		},
+		{
+			name:  "sync_03_village_sprawl_blue_hour_cel.png",
+			hour:  18.75,
+			anime: true,
+			pos:   math3d.Vec3{X: 255.0, Y: 62.0, Z: 96.0},
+			tgt:   math3d.Vec3{X: 495.0, Y: 8.0, Z: -135.0},
+			fov:   48,
+		},
+		{
+			name:  "sync_04_hilltop_panorama_dusk_pbr.png",
+			hour:  17.65,
+			anime: false,
+			pos:   math3d.Vec3{X: 14.2, Y: 51.15, Z: 556.0},
+			tgt:   math3d.Vec3{X: 0.0, Y: 44.0, Z: 60.0},
+			fov:   52,
+		},
+	}
+
+	_ = os.MkdirAll(outDir, 0o755)
+	for _, sh := range shots {
+		r.AnimeMode = sh.anime
+		exp := float32(SampleAtmosphere(sh.hour).Exposure)
+		cam := scene3d.Camera{
+			Pos:        sh.pos,
+			Projection: scene3d.PerspectiveProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+		}
+		cam.LookAt(sh.tgt, math3d.Vec3{X: 0, Y: 1, Z: 0})
+
+		for pass := 0; pass < 2; pass++ {
+			frame := dev.BeginFrame(time.Now())
+			r.Draw(frame, cam, sh.hour, exp, true, surf.hw, surf.hw, false)
+			frame.Submit()
+			dev.EndFrame(frame)
+			surf.waitIdle()
+			if err := surf.lastErr(); err != nil {
+				t.Fatalf("render %s GPU error: %v", sh.name, err)
+			}
+		}
+		img, err := surf.readImg()
+		if err != nil {
+			t.Fatalf("read %s image: %v", sh.name, err)
+		}
+		if img == nil {
+			t.Fatalf("render %s returned nil image", sh.name)
 		}
 		p := filepath.Join(outDir, sh.name)
 		f, err := os.Create(p)

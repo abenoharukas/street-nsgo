@@ -32,7 +32,7 @@ func classifyAnimeMaterialKind(matName string, isTower, isWetGround bool) int {
 	if _, isEm := classifyEmissiveMaterial(matName); isEm {
 		return animeKindLuminous
 	}
-	for _, kw := range []string{"lantern", "chochin", "warm_lamp", "neon", "bulb", "halo", "glow", "light_strip", "headlight", "taillight"} {
+	for _, kw := range []string{"lantern", "chochin", "warm_lamp", "street_lamp", "neon", "bulb", "halo", "glow", "light_strip", "headlight", "taillight"} {
 		if strings.Contains(nl, kw) {
 			return animeKindLuminous
 		}
@@ -74,11 +74,11 @@ func classifyAnimeMaterialKind(matName string, isTower, isWetGround bool) int {
 }
 
 // animeSurfaceHelpersWGSL provides dual-track 1980s Japanese animation surface shading:
-//   1. Gouache / Poster-Color Background Art (buildings, towers, streets, trees):
-//      diagonal flat-brush bristle streaks, vertical concrete rain-wash stains, paper grain,
-//      feathered brushwork shadow terminators, and luminous ultramarine/violet shadow shifts.
-//   2. 1980s Cel-Paint Foreground Subjects (vehicles, street props, shop signs):
-//      razor-sharp derivative-AA 3-band cel shading, crisp specular band, and binary backlight rim.
+//  1. Gouache / Poster-Color Background Art (buildings, towers, streets, trees):
+//     diagonal flat-brush bristle streaks, vertical concrete rain-wash stains, paper grain,
+//     feathered brushwork shadow terminators, and luminous ultramarine/violet shadow shifts.
+//  2. 1980s Cel-Paint Foreground Subjects (vehicles, street props, shop signs):
+//     razor-sharp derivative-AA 3-band cel shading, crisp specular band, and binary backlight rim.
 const animeSurfaceHelpersWGSL = `
 fn anime_unpack_wet_flag(raw_tag: f32) -> f32 {
 	let kind = floor(raw_tag * 0.125 + 0.001);
@@ -377,12 +377,12 @@ fn shade_anime_surface(
 // from the already-culled StaticMegaBatch draw lists:
 //   - out.rgb = geometric world normal * 0.5 + 0.5 (smooth flat planes, crisp architectural creases)
 //   - out.a   = material class:
-//       0.00 = sky (cleared background, no ink lines)
-//       0.22 = thin gouache ground / paving
-//       0.32 = gouache foliage clusters
-//       0.46 = standard gouache architecture (static hand-drawn colored-pencil wobble & brush-pressure gaps)
-//       0.76 = 80s cel foreground subject (crisp dark cel ink + 12fps temporal line boil!)
-//       0.94 = luminous core (suppresses ink lines across glowing lamps, lanterns & neon)
+//     0.00 = sky (cleared background, no ink lines)
+//     0.22 = thin gouache ground / paving
+//     0.32 = gouache foliage clusters
+//     0.46 = standard gouache architecture (static hand-drawn colored-pencil wobble & brush-pressure gaps)
+//     0.76 = 80s cel foreground subject (crisp dark cel ink + 12fps temporal line boil!)
+//     0.94 = luminous core (suppresses ink lines across glowing lamps, lanterns & neon)
 var animeGBufCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d.DepthLayerWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;

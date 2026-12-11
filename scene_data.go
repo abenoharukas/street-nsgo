@@ -27,13 +27,13 @@ import (
 )
 
 const (
-	defaultGLBPath             = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
-	defaultStreamScriptPath    = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
-	defaultTowerGLBPath        = "/Users/raku/repos/blender-works/model_viewer/assets/the_stack.optimized.glb"
-	fallbackTowerGLBPath       = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
-	defaultHighriseGLBPath     = "/Users/raku/repos/blender-works/model_viewer/assets/highrise_house.optimized.glb"
-	fallbackHighriseGLBPath    = "/Users/raku/repos/blender-works/works/highrise_house/out/highrise_house.glb"
-	defaultSceneJSONPath       = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
+	defaultGLBPath          = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
+	defaultStreamScriptPath = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
+	defaultTowerGLBPath     = "/Users/raku/repos/blender-works/model_viewer/assets/the_stack.optimized.glb"
+	fallbackTowerGLBPath    = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
+	defaultHighriseGLBPath  = "/Users/raku/repos/blender-works/model_viewer/assets/highrise_house.optimized.glb"
+	fallbackHighriseGLBPath = "/Users/raku/repos/blender-works/works/highrise_house/out/highrise_house.glb"
+	defaultSceneJSONPath    = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
 )
 
 func resolveModelGLBPath(primary, fallback string) string {
@@ -348,9 +348,9 @@ func streetStreamCachePath(hasHighrise bool) string {
 	if err != nil || dir == "" {
 		return ""
 	}
-	name := "street_stream_v1.nstr"
+	name := "street_stream_v2.nstr"
 	if hasHighrise {
-		name = "street_stream_hr_v1.nstr"
+		name = "street_stream_hr_v2.nstr"
 	}
 	return filepath.Join(dir, "street-nsgo", name)
 }
@@ -369,13 +369,14 @@ func isStreamCacheFresh(cachePath, scriptPath, jsonPath string) bool {
 	}
 	checkFile(scriptPath)
 	checkFile(jsonPath)
+	checkFile(filepath.Join(filepath.Dir(scriptPath), "offline_emissive.json"))
 	webDir := filepath.Clean(filepath.Join(filepath.Dir(scriptPath), "..", "web"))
 	_ = filepath.WalkDir(webDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(p))
-		if ext == ".js" || ext == ".mjs" || ext == ".json" {
+		if ext == ".js" || ext == ".mjs" || ext == ".json" || ext == ".glb" {
 			if info, err := d.Info(); err == nil && info.ModTime().After(newest) {
 				newest = info.ModTime()
 			}
@@ -680,7 +681,7 @@ func appendStream(out *streetScene, r io.Reader) error {
 		}
 
 		if strength <= 0 {
-			strength = 1.0
+			strength = 0
 		}
 		if strength > 1.0 {
 			strength = 0.45 + float32(math.Log1p(float64(strength-1.0)))*0.11
@@ -1262,9 +1263,10 @@ func isWalkableSurfaceMaterial(nameLower string, isTower bool) bool {
 	}
 	switch nameLower {
 	case "ground", "road_asphalt", "lane_asphalt", "asphalt_apron",
-		"sidewalk", "promenade_paver", "plaza", "plaza_border",
+		"distant_road_asphalt", "distant_urban_ground",
+		"sidewalk", "promenade_paver", "plaza", "plaza_lawn", "plaza_border",
 		"park_grass", "lot_pad", "concrete", "charcoal_granite",
-		"ivory_stone", "wood_warm", "ditch_slab":
+		"ivory_stone", "wood_warm", "ditch_slab", "tactile_yellow":
 		return true
 	}
 	return strings.Contains(nameLower, "paver") || strings.Contains(nameLower, "plaza") || strings.Contains(nameLower, "sidewalk")
