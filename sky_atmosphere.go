@@ -552,7 +552,7 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 		pos = vec2<f32>(-1.0, 3.0);
 	}
 	var out: SkyOut;
-	out.clip = vec4<f32>(pos, 0.9999, 1.0);
+	out.clip = vec4<f32>(pos, 1.0, 1.0);
 	out.ndc = pos;
 	return out;
 }
@@ -750,6 +750,9 @@ fn sky_eval_cumulus_ring(
 
 	let tower_boost = smoothstep(0.48, 0.84, sky_vnoise2(c_pos * 0.66 + vec2<f32>(8.2, -3.4)));
 	let env_h = select(raw_mound * 1.18, pow(max(raw_mound, 0.0), 0.76), raw_mound > 0.0) * max_height * (0.48 + 0.64 * tower_boost);
+	if (up > base_up + env_h + max_height * 0.22) {
+		return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+	}
 
 	let p3 = rd_w * freq + seed;
 	let b1 = sky_puffs3(p3 * 1.05);
@@ -803,30 +806,64 @@ fn sky_eval_cumulus_ring(
 	return vec4<f32>(illum, rim_glow, h_rel, alpha);
 }
 
-// Golden-ratio triple-rotated + curl-warped 3D FBM macro cloud continent envelope.
-// Mutually incommensurate 3D orientations eliminate cubic lattice boxes while producing
-// sweeping multi-bay Studio Ghibli cloud banks instead of isolated single-ball lumps.
+// Seamless 8-cell 3D L4-smooth cloud-core field (centers in [0.34, 0.66]^3, r <= 0.84).
+// Guarantees each cloud bank has a dense, solid core that spreads outward without interior swiss-cheese holes.
+fn sky_cloud_cores(p: vec3<f32>) -> f32 {
+	let v = floor(p + vec3<f32>(0.5, 0.5, 0.5));
+	var sum4: f32 = 0.0;
+	for (var dz: i32 = -1; dz <= 0; dz = dz + 1) {
+		for (var dy: i32 = -1; dy <= 0; dy = dy + 1) {
+			for (var dx: i32 = -1; dx <= 0; dx = dx + 1) {
+				let c = v + vec3<f32>(f32(dx), f32(dy), f32(dz));
+				let h = sky_hash43(c);
+				let presence = fract(h.w * 17.3 + h.x * 7.1);
+				let amp = smoothstep(0.38, 0.76, presence) * (0.75 + 0.25 * h.z);
+				if (amp > 0.001) {
+					let center = c + vec3<f32>(0.34, 0.34, 0.34) + h.xyz * 0.32;
+					let r = 0.66 + 0.18 * h.w;
+					let diff = p - center;
+					let d2 = dot(diff, diff);
+					let r2 = r * r;
+					if (d2 < r2) {
+						let q = 1.0 - d2 / r2;
+						let dome = sqrt(q + 0.01) * smoothstep(0.0, 0.26, q) * amp;
+						let dm2 = dome * dome;
+						sum4 = sum4 + dm2 * dm2;
+					}
+				}
+			}
+		}
+	}
+	return min(sqrt(sqrt(sum4)), 1.04);
+}
+
+// Center-dense, curl-warped 3D cloud-core continent envelope.
+// Every cloud mass forms a large, solid clump in the center and spreads outward into wispy lobes,
+// eliminating both hollow rings and round "marshmallow" silhouettes.
 fn sky_dome_macro(q: vec3<f32>) -> f32 {
 	let q1 = sky_rot3(q);
 	let q2 = sky_rot3(q1);
 	let q3 = sky_rot3(q2);
-	let w = vec3<f32>(
-		sky_noise3(q1 * 0.82 + vec3<f32>(1.7, 3.9, -2.3)),
-		sky_noise3(q2 * 0.82 + vec3<f32>(-4.1, 1.2, 5.4)),
-		sky_noise3(q3 * 0.82 + vec3<f32>(2.8, -5.1, 1.9)),
+	let w1 = vec3<f32>(
+		sky_noise3(q1 * 0.65 + vec3<f32>(1.7, 3.9, -2.3)),
+		sky_noise3(q2 * 0.65 + vec3<f32>(-4.1, 1.2, 5.4)),
+		sky_noise3(q3 * 0.65 + vec3<f32>(2.8, -5.1, 1.9)),
 	) - vec3<f32>(0.5, 0.5, 0.5);
-	let qw1 = q1 + w * 0.46;
-	let qw2 = sky_rot3(qw1);
-	let qw3 = sky_rot3(qw2);
-	return sky_noise3(qw1) * 0.52 +
-		sky_noise3(qw2 * 1.63 + vec3<f32>(4.3, -2.7, 6.1)) * 0.31 +
-		sky_noise3(qw3 * 2.67 + vec3<f32>(-3.5, 5.8, -1.9)) * 0.17;
+	let w2 = vec3<f32>(
+		sky_noise3(q2 * 1.45 + vec3<f32>(5.3, -1.7, 3.1)),
+		sky_noise3(q3 * 1.45 + vec3<f32>(-2.9, 4.4, -1.5)),
+		sky_noise3(q1 * 1.45 + vec3<f32>(1.1, -3.6, 6.2)),
+	) - vec3<f32>(0.5, 0.5, 0.5);
+	let qw = q1 + w1 * 0.52 + w2 * 0.22;
+	let primary = sky_cloud_cores(qw);
+	let secondary = sky_cloud_cores(sky_rot3(qw) * 1.75 + vec3<f32>(4.3, -2.7, 6.1));
+	return clamp(max(primary, primary * 0.72 + secondary * 0.38), 0.0, 1.0);
 }
 
 // Evaluates unified 3D Isotropic Sky-Dome Cumulus directly on the 3D view ray rd from mid-sky
 // straight across 90-degree overhead zenith (up = 1.0):
 //   - Zero azimuth/polar singularity, zero constant-rd.y bowl ring, and zero screen-space derivatives (100% uniform-flow safe)
-//   - Same 4-octave L4-smooth 3D spherical cauliflower silhouette (sky_puffs3) as distant horizon clouds
+//   - Solid center-dense cores with broken, wispy vaporous edges that softly dissipate into the sky
 //   - Per-cloud calmer bases at mid-elevation smoothly transitioning to 360-degree billowy cumulus crowns overhead
 //   - Sky-dome tangent sun relief preserving crisp 4-tone Studio Ghibli cel shading even at midday zenith
 // Returns vec4(illum, rim_glow, side_crown, alpha).
@@ -847,19 +884,19 @@ fn sky_eval_dome_cumulus(
 	let sn = sin(wind_ang);
 	let rd_w = vec3<f32>(rd.x * cs - rd.z * sn, rd.y, rd.x * sn + rd.z * cs);
 
-	let q_scale = vec3<f32>(macro_freq * 0.74, macro_freq * 2.25, macro_freq * 1.38);
+	let q_scale = vec3<f32>(macro_freq * 0.90, macro_freq * 1.25, macro_freq * 1.15);
 	let q = rd_w * q_scale + drift + seed;
 	let macro_n = sky_dome_macro(q);
 
-	// Smooth threshold erosion shrinks clouds naturally to zero before min_up (zero hard cutoff line, zero ghostly alpha fade)
+	// Smooth threshold erosion shrinks clouds naturally to zero before min_up (zero hard cutoff line)
 	let elev_erode = (1.0 - smoothstep(min_up, min_up + 0.16, up)) * 0.42;
 	let eff_thresh = cover_thresh + elev_erode;
 	let raw_mound = (macro_n - eff_thresh) / max(0.88 - cover_thresh, 0.16);
-	if (raw_mound < -0.20) {
+	if (raw_mound < -0.26) {
 		return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 	}
 
-	// Per-cloud vertical gradient: calmer underside on mid-sky clouds, full 360-deg cauliflower crowns near zenith
+	// Per-cloud vertical gradient: calmer underside on mid-sky clouds, full 360-deg crowns near zenith
 	let rd_above = normalize(rd_w + vec3<f32>(0.0, 0.08, 0.0));
 	let macro_above = sky_dome_macro(rd_above * q_scale + drift + seed);
 	let side_crown = clamp(0.50 + (macro_n - macro_above) * 4.2, 0.0, 1.0);
@@ -870,37 +907,45 @@ fn sky_eval_dome_cumulus(
 	let p3_r1 = sky_rot3(p3);
 	let b2 = sky_puffs3(p3_r1 * 2.30 + vec3<f32>(7.1, -3.4, 5.9));
 	let b3 = sky_puffs3(sky_rot3(p3_r1) * 5.00 + vec3<f32>(-4.3, 8.7, 2.6));
-	let b4 = abs(sky_noise3(p3 * 10.8 + vec3<f32>(3.1, -6.7, 4.9)) * 2.0 - 1.0);
+	let b4 = sky_noise3(p3 * 4.4 + vec3<f32>(1.9, -3.2, 5.7));
+	let b5 = sky_noise3(p3 * 9.6 + vec3<f32>(3.1, -6.7, 4.9));
 
-	let cauli_disp = ((b1 - 0.55) * 0.46 + (b2 - 0.55) * 0.22 + (b3 - 0.55) * 0.09 + (b4 - 0.42) * 0.035) * 0.31 * crown_factor;
-	let mound_core = select(raw_mound * 1.32, pow(max(raw_mound, 0.0), 0.70) * 0.40, raw_mound > 0.0);
+	// Protect the dense interior core from negative erosion so no holes can form in the middle,
+	// while allowing strong irregular/wispy breakup along the outer perimeter to avoid oval shapes.
+	let core_protect = smoothstep(0.16, 0.48, raw_mound);
+	let raw_disp = ((b1 - 0.52) * 0.34 + (b2 - 0.52) * 0.20 + (b3 - 0.52) * 0.12 + (b4 - 0.48) * 0.38 + (b5 - 0.48) * 0.20) * 0.58 * crown_factor;
+	let edge_boost = mix(1.45, 0.65, core_protect);
+	let cauli_disp = select(raw_disp * (1.0 - core_protect * 0.88), raw_disp * edge_boost, raw_disp > 0.0);
+	let mound_core = select(raw_mound * 1.15, pow(max(raw_mound, 0.0), 0.78) * 0.72, raw_mound > 0.0);
 	let field = mound_core + cauli_disp;
 
-	let edge_w = select(0.028, 0.0085, anime_mode);
-	let alpha = smoothstep(0.0, edge_w, field);
+	// Soft vaporous boundary: water vapor thins out and dissolves gradually into the sky
+	let edge_w = select(0.19, 0.13, anime_mode);
+	let base_alpha = smoothstep(0.0, edge_w, field);
+	let skirt = 1.0 - smoothstep(0.03, edge_w * 1.40, field);
+	let vapor_noise = b4 * 0.55 + b5 * 0.45;
+	let vapor_fade = clamp(base_alpha - skirt * (1.0 - vapor_noise) * 0.36, 0.0, 1.0);
+	let alpha = vapor_fade * vapor_fade * (3.0 - 2.0 * vapor_fade);
 	if (alpha <= 0.002) {
 		return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 	}
 
-	// Sky-dome tangent sun vector keeps crisp directional sunward/leeward cel relief even at 90-deg overhead zenith
+	// Sky-dome tangent sun vector keeps calm, broad directional cel relief without interior lumpy bumps
 	let sun_w_xz = vec2<f32>(sun_xz.x * cs - sun_xz.y * sn, sun_xz.x * sn + sun_xz.y * cs);
 	let up_bias = 0.85 * (1.0 - up * 0.82);
 	let light_dir = normalize(vec3<f32>(sun_w_xz.x, up_bias, sun_w_xz.y));
 
 	let rd_lit = normalize(rd_w + light_dir * 0.14);
 	let macro_sun = sky_dome_macro(rd_lit * q_scale + drift + seed);
-	let bank_lit = clamp(0.53 + (macro_n - macro_sun) * 4.20, 0.0, 1.0);
+	let bank_lit = clamp(0.53 + (macro_n - macro_sun) * 3.80, 0.0, 1.0);
 
 	let p3_sun = p3 + light_dir * 0.36;
 	let b1_sun = sky_puffs3(p3_sun * 1.05);
-	let b2_sun = sky_puffs3(sky_rot3(p3_sun) * 2.30 + vec3<f32>(7.1, -3.4, 5.9));
-	let lobe_here = b1 * 0.78 + b2 * 0.22;
-	let lobe_sun = b1_sun * 0.78 + b2_sun * 0.22;
-	let dome_lit = clamp(0.53 + (lobe_here - lobe_sun) * 1.65, 0.0, 1.0);
+	let dome_lit = clamp(0.52 + (b1 - b1_sun) * 1.10, 0.0, 1.0);
 
 	let crown_lit = mix(side_crown, bank_lit, smoothstep(0.45, 0.82, up));
-	let illum = bank_lit * 0.54 + crown_lit * 0.24 + dome_lit * 0.22;
-	let rim_glow = (1.0 - smoothstep(0.002, 0.030, field)) * smoothstep(0.42, 0.76, bank_lit) * (0.35 + 0.65 * dome_lit);
+	let illum = bank_lit * 0.66 + crown_lit * 0.24 + dome_lit * 0.10;
+	let rim_glow = (1.0 - smoothstep(0.01, 0.09, field)) * smoothstep(0.42, 0.76, bank_lit) * (0.45 + 0.55 * dome_lit);
 
 	return vec4<f32>(illum, rim_glow, side_crown, alpha);
 }
@@ -1109,12 +1154,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 			cloud_coverage = max(cloud_coverage, u_a);
 		}
 
-		// 4) Secondary High-Sky 3D Dome Cumulus (opaque gouache cloudlets adding parallax depth across upper sky & zenith)
+		// 4) Secondary High-Sky 3D Dome Cumulus (larger vaporous cloud banks adding parallax depth across upper sky & zenith)
 		if (up > 0.26) {
 			let sec_thresh = mix(0.64, 0.34, cloud_cover);
 			let sec_c = sky_eval_dome_cumulus(
 				rd, up, sun_xz, 0.26,
-				3.8, 11.8, sec_thresh, 0.48,
+				2.25, 9.8, sec_thresh, 0.48,
 				vec3<f32>(u_time * 0.0035, 0.0, u_time * 0.0018), vec3<f32>(5.7, -3.1, 8.4),
 				anime_mode,
 			);
@@ -1122,9 +1167,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 				let s_illum = sec_c.x + pow(sun_dot, 4.0) * 0.16;
 				var s_col: vec3<f32>;
 				if (anime_mode) {
-					s_col = mix(g_shd, g_mid, smoothstep(0.25, 0.36, s_illum));
-					s_col = mix(s_col, g_lit, smoothstep(0.45, 0.56, s_illum));
-					s_col = mix(s_col, g_rim, smoothstep(0.72, 0.84, s_illum + sec_c.y * 0.36));
+					s_col = mix(g_shd, g_mid, smoothstep(0.22, 0.42, s_illum));
+					s_col = mix(s_col, g_lit, smoothstep(0.42, 0.62, s_illum));
+					s_col = mix(s_col, g_rim, smoothstep(0.68, 0.88, s_illum + sec_c.y * 0.36));
 					s_col = mix(s_col, vec3<f32>(0.20, 0.25, 0.40), cloud_darkness * 0.74);
 				} else {
 					let day_s = atmo.cloud_tint.rgb * (0.52 + 0.60 * s_illum) + atmo.glow_color.rgb * (sec_c.y * sun_elev * 0.36);
@@ -1138,12 +1183,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 			}
 		}
 
-		// 5) Hero Upper-Sky & Overhead 3D Sculptural Cumulus (sweeping Ghibli cumulus banks across 28..90 deg zenith!)
+		// 5) Hero Upper-Sky & Overhead 3D Sculptural Cumulus (broad sweeping cloud banks across 28..90 deg zenith!)
 		if (up > 0.28) {
 			let dom_thresh = mix(0.60, 0.30, cloud_cover);
 			let dom_c = sky_eval_dome_cumulus(
 				rd, up, sun_xz, 0.28,
-				2.65, 9.0, dom_thresh, -0.32,
+				1.55, 7.6, dom_thresh, -0.32,
 				vec3<f32>(u_time * 0.0052, 0.0, u_time * 0.0024), vec3<f32>(-4.2, 6.8, -2.9),
 				anime_mode,
 			);
@@ -1151,9 +1196,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 				let d_illum = dom_c.x + pow(sun_dot, 4.0) * 0.16;
 				var d_col: vec3<f32>;
 				if (anime_mode) {
-					d_col = mix(g_shd, g_mid, smoothstep(0.25, 0.36, d_illum));
-					d_col = mix(d_col, g_lit, smoothstep(0.45, 0.56, d_illum));
-					d_col = mix(d_col, g_rim, smoothstep(0.72, 0.84, d_illum + dom_c.y * 0.36));
+					d_col = mix(g_shd, g_mid, smoothstep(0.22, 0.42, d_illum));
+					d_col = mix(d_col, g_lit, smoothstep(0.42, 0.62, d_illum));
+					d_col = mix(d_col, g_rim, smoothstep(0.68, 0.88, d_illum + dom_c.y * 0.36));
 					let ub_scale = 0.22 * (1.0 - smoothstep(0.45, 0.85, up) * 0.65);
 					let under_bounce = (1.0 - smoothstep(0.0, 0.26, dom_c.z)) * afterglow * ub_scale * (0.35 + 0.65 * azim_raw);
 					d_col = d_col + atmo.glow_color.rgb * under_bounce;
@@ -1355,7 +1400,7 @@ func NewSkyDome(cx *core.Scope, dev *gpu.Device, opts SkyDomeOptions) (*SkyDome,
 		DepthStencil: &gpu.DepthStencilState{
 			Format:       depthFmt,
 			DepthWrite:   false,
-			DepthCompare: gpu.CompareAlways,
+			DepthCompare: gpu.CompareLessEqual,
 		},
 		Targets: []gpu.ColorTargetState{{
 			Format:    colorFmt,
