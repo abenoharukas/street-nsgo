@@ -89,7 +89,7 @@ func (c *flyCamera) setLookAt(pos, target math3d.Vec3, fovDeg float32, preserveF
 	}
 	c.vel = math3d.Vec3{}
 	c.lastSpaceTap = time.Time{}
-	groundY := sampleGroundHeight(sc, pos.X, pos.Z, pos.Y-walkEyeHeight, false) + walkEyeHeight
+	groundY := sampleGroundHeight(sc, pos.X, pos.Z, pos.Y-walkEyeHeight, 0.95) + walkEyeHeight
 	if preserveFlight && pos.Y > groundY+0.6 {
 		c.pos = pos
 		c.flying = true
@@ -133,7 +133,7 @@ func (c *flyCamera) onSpacePressed(now time.Time, sc *streetScene) {
 	}
 	c.lastSpaceTap = now
 	if !c.flying {
-		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, false) + walkEyeHeight
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, 0.25) + walkEyeHeight
 		if c.grounded || c.pos.Y <= groundY+0.08 {
 			c.vel.Y = jumpInitSpeed
 			c.grounded = false
@@ -148,11 +148,12 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 	if sc != nil && !c.snappedToScene {
 		c.snappedToScene = true
 		if !c.flying {
-			c.pos.Y = sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, false) + walkEyeHeight
+			c.pos.Y = sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, 0.95) + walkEyeHeight
 			c.grounded = true
 		}
 	}
 
+	prevFootY := c.pos.Y - walkEyeHeight
 	sy, cy := math.Sin(c.yaw), math.Cos(c.yaw)
 	fwdX, fwdZ := -sy, -cy
 	rightX, rightZ := cy, -sy
@@ -161,7 +162,7 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 	altMult := 1.0
 	speed := float64(walkMoveSpeed)
 	if c.flying {
-		curGroundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
+		curGroundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, 0.25) + walkEyeHeight
 		agl := math.Max(0, float64(c.pos.Y-curGroundY))
 		altMult = math.Min(flyMaxMult, 1.0+(agl/flyAltStep)*flyAltGain)
 		speed = float64(flyMoveSpeed) * altMult
@@ -193,7 +194,13 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 		c.vel.Y += float32((climb*flyVertSpeed - float64(c.vel.Y)) * vBlend)
 		c.pos = c.pos.Add(c.vel.Scale(float32(dt)))
 
-		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
+		// One-way floors: ascending passes freely UP through overhead slabs;
+		// descending or hovering lands cleanly on any slab at or below prevFootY.
+		stepUp := float32(0.25)
+		if c.vel.Y > 0.05 {
+			stepUp = 0
+		}
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, stepUp) + walkEyeHeight
 		if c.pos.Y <= groundY {
 			c.pos.Y = groundY
 			if shiftHeld || descendAlias || c.vel.Y < 0 {
@@ -203,13 +210,20 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 			}
 		}
 	} else {
-		prevFootY := c.pos.Y - walkEyeHeight
 		c.vel.Y -= float32(walkGravity * dt)
 		c.pos.X += c.vel.X * float32(dt)
 		c.pos.Z += c.vel.Z * float32(dt)
 		c.pos.Y += c.vel.Y * float32(dt)
 
-		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, false) + walkEyeHeight
+		// Ascending jump passes up through overhead floors; falling catches
+		// any slab crossed since prevFootY without snapping up; walking steps up stairs/curbs.
+		stepUp := float32(0.95)
+		if c.vel.Y > 0.05 {
+			stepUp = 0
+		} else if c.vel.Y < -2.5 {
+			stepUp = 0.25
+		}
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, stepUp) + walkEyeHeight
 		if c.pos.Y <= groundY || (c.grounded && c.vel.Y <= 0 && c.pos.Y-groundY <= 0.45) {
 			c.pos.Y = groundY
 			c.vel.Y = 0
@@ -225,20 +239,24 @@ func (c *flyCamera) wheelStep(delta float64, sc *streetScene) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sy, cy := math.Sin(c.yaw), math.Cos(c.yaw)
+	prevFootY := c.pos.Y - walkEyeHeight
 	if c.flying {
 		sp, cp := math.Sin(c.pitch), math.Cos(c.pitch)
 		forward := math3d.Vec3{X: float32(-sy * cp), Y: float32(sp), Z: float32(-cy * cp)}
 		c.pos = c.pos.Add(forward.Scale(float32(delta)))
-		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, true) + walkEyeHeight
+		stepUp := float32(0.25)
+		if float64(forward.Y)*delta > 0.05 {
+			stepUp = 0
+		}
+		groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, stepUp) + walkEyeHeight
 		if c.pos.Y < groundY {
 			c.pos.Y = groundY
 		}
 		return
 	}
-	prevFootY := c.pos.Y - walkEyeHeight
 	c.pos.X += float32(-sy * delta)
 	c.pos.Z += float32(-cy * delta)
-	groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, false) + walkEyeHeight
+	groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, 0.95) + walkEyeHeight
 	c.pos.Y = groundY
 	c.grounded = true
 }

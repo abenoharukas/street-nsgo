@@ -323,6 +323,8 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 		return nil, highriseErr
 	}
 
+	appendWebVehicles(out)
+
 	out.TowerMatStart = len(out.Materials)
 	out.TowerMeshStart = len(out.Meshes)
 	out.TowerInstStart = len(out.Instances)
@@ -1249,27 +1251,27 @@ type walkTri struct {
 }
 
 type walkableGrid struct {
-	invCell float64
-	cells   map[walkCellKey][]walkTri
+	invCell  float64
+	cells    map[walkCellKey][]walkTri
+	wideTris []walkTri
 }
 
-func isWalkableSurfaceMaterial(nameLower string, isTower bool) bool {
-	if isTower {
-		switch nameLower {
-		case "stack_ground", "stack_lawn", "stack_track", "stack_slabs":
-			return true
-		}
-		return false
-	}
-	switch nameLower {
-	case "ground", "road_asphalt", "lane_asphalt", "asphalt_apron",
-		"distant_road_asphalt", "distant_urban_ground",
-		"sidewalk", "promenade_paver", "plaza", "plaza_lawn", "plaza_border",
-		"park_grass", "lot_pad", "concrete", "charcoal_granite",
-		"ivory_stone", "wood_warm", "ditch_slab", "tactile_yellow":
+func isWalkableSurfaceMaterial(nameLower string, _ bool) bool {
+	if nameLower == "" {
 		return true
 	}
-	return strings.Contains(nameLower, "paver") || strings.Contains(nameLower, "plaza") || strings.Contains(nameLower, "sidewalk")
+	for _, skip := range []string{
+		"distant_win_", "distant_street_lamp",
+		"tree", "leaf", "leaves", "foliage", "canopy", "bush", "hedge", "flower", "sakura", "trunk", "branch",
+		"kei_car_", "kei_plate_", "car_", "rolling stock", "wheel", "tire", "pantograph",
+		"undercarriage", "headlamp", "taillamp", "clearlens", "platebacking", "plateface",
+		"emissive_", "lantern", "lamp", "wire", "cable", "powerline", "fascia", "poster", "noren",
+	} {
+		if strings.Contains(nameLower, skip) {
+			return false
+		}
+	}
+	return true
 }
 
 func buildWalkableGrid(sc *streetScene) *walkableGrid {
@@ -1356,13 +1358,14 @@ func buildWalkableGrid(sc *streetScene) *walkableGrid {
 				gx1 := int32(math.Floor(float64(maxX) * invCell))
 				gz0 := int32(math.Floor(float64(minZ) * invCell))
 				gz1 := int32(math.Floor(float64(maxZ) * invCell))
-				if gx1-gx0 > 96 || gz1-gz0 > 96 {
-					continue
-				}
 				wt := walkTri{
 					p0: wp0, p1: wp1, p2: wp2,
 					minX: minX, maxX: maxX,
 					minZ: minZ, maxZ: maxZ,
+				}
+				if gx1-gx0 > 96 || gz1-gz0 > 96 {
+					g.wideTris = append(g.wideTris, wt)
+					continue
 				}
 				for gz := gz0; gz <= gz1; gz++ {
 					for gx := gx0; gx <= gx1; gx++ {
@@ -1453,9 +1456,11 @@ func suzuranFallbackGroundY(x, z float64) float32 {
 	return float32(base + 0.08)
 }
 
-// sampleGroundHeight returns the walkable floor elevation (metres, excluding eye height) at (x, z),
-// climbing curbs/stairs/ramps up to +1.25 m above footY while ignoring overhead roofs and bridges.
-func sampleGroundHeight(sc *streetScene, x, z, footY float32, flying bool) float32 {
+// sampleGroundHeight returns the highest walkable floor elevation (metres, excluding eye height)
+// at (x, z) that is at or below footY + stepUp. Vertical walls are excluded from WalkGrid so
+// the camera passes freely through walls, while floors act as one-way surfaces: pass stepUp=0
+// when ascending to pass up through overhead slabs, and stepUp=0.25..0.95 when descending/walking.
+func sampleGroundHeight(sc *streetScene, x, z, footY, stepUp float32) float32 {
 	baseY := suzuranFallbackGroundY(float64(x), float64(z))
 	if sc == nil || sc.WalkGrid == nil {
 		return baseY
@@ -1466,41 +1471,45 @@ func sampleGroundHeight(sc *streetScene, x, z, footY float32, flying bool) float
 		gz: int32(math.Floor(float64(z) * g.invCell)),
 	}
 	tris := g.cells[k]
-	if len(tris) == 0 {
+	if len(tris) == 0 && len(g.wideTris) == 0 {
 		return baseY
 	}
-	maxStep := float32(1.25)
-	if flying {
-		maxStep = 0.35
-	}
-	maxY := footY + maxStep
+	maxY := footY + stepUp
 	bestY := float32(-math.MaxFloat32)
 	found := false
 	const eps = 1e-3
-	for i := range tris {
-		t := &tris[i]
-		if x < t.minX-0.02 || x > t.maxX+0.02 || z < t.minZ-0.02 || z > t.maxZ+0.02 {
-			continue
+	evalTris := func(list []walkTri) {
+		for i := range list {
+			t := &list[i]
+			if x < t.minX-0.02 || x > t.maxX+0.02 || z < t.minZ-0.02 || z > t.maxZ+0.02 {
+				continue
+			}
+			ax, az := t.p0.X, t.p0.Z
+			bx, bz := t.p1.X, t.p1.Z
+			cx, cz := t.p2.X, t.p2.Z
+			det := (bz-cz)*(ax-cx) + (cx-bx)*(az-cz)
+			if det > -1e-6 && det < 1e-6 {
+				continue
+			}
+			invDet := 1.0 / det
+			u := ((bz-cz)*(x-cx) + (cx-bx)*(z-cz)) * invDet
+			v := ((cz-az)*(x-cx) + (ax-cx)*(z-cz)) * invDet
+			w := 1.0 - u - v
+			if u < -eps || v < -eps || w < -eps {
+				continue
+			}
+			y := u*t.p0.Y + v*t.p1.Y + w*t.p2.Y
+			if y <= maxY && y > bestY {
+				bestY = y
+				found = true
+			}
 		}
-		ax, az := t.p0.X, t.p0.Z
-		bx, bz := t.p1.X, t.p1.Z
-		cx, cz := t.p2.X, t.p2.Z
-		det := (bz-cz)*(ax-cx) + (cx-bx)*(az-cz)
-		if det > -1e-6 && det < 1e-6 {
-			continue
-		}
-		invDet := 1.0 / det
-		u := ((bz-cz)*(x-cx) + (cx-bx)*(z-cz)) * invDet
-		v := ((cz-az)*(x-cx) + (ax-cx)*(z-cz)) * invDet
-		w := 1.0 - u - v
-		if u < -eps || v < -eps || w < -eps {
-			continue
-		}
-		y := u*t.p0.Y + v*t.p1.Y + w*t.p2.Y
-		if y <= maxY && y > bestY {
-			bestY = y
-			found = true
-		}
+	}
+	if len(g.wideTris) > 0 {
+		evalTris(g.wideTris)
+	}
+	if len(tris) > 0 {
+		evalTris(tris)
 	}
 	if found {
 		if bestY < baseY-0.6 && baseY <= maxY {
