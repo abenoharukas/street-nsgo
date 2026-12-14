@@ -101,6 +101,17 @@ func (c *flyCamera) setLookAt(pos, target math3d.Vec3, fovDeg float32, preserveF
 	}
 }
 
+func (c *flyCamera) setTourPose(pos math3d.Vec3, yawRad, pitchRad float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pos = pos
+	c.yaw = yawRad
+	c.pitch = pitchRad
+	c.vel = math3d.Vec3{}
+	c.flying = true
+	c.grounded = false
+}
+
 func (c *flyCamera) lookBy(dx, dy float64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -383,6 +394,23 @@ func Root(cx *core.Scope) core.Node {
 	cx.OnKey("9", toggleAnime)
 	cx.OnKey("c", toggleAnime)
 	cx.OnKey("r", setWalk)
+
+	jsSim, jsErr := newTownJSSim(defaultTownSimJSPath)
+	if jsErr != nil {
+		fmt.Printf("town-sim.js init warning: %v\n", jsErr)
+	}
+	tourActiveSig := core.NewSignal(cx, false)
+	tourTime := 0.0
+	cx.OnKey("t", func() {
+		if jsSim == nil {
+			return
+		}
+		next := !tourActiveSig.Get()
+		tourActiveSig.Set(next)
+		if next {
+			tourTime = 0
+		}
+	})
 	var spaceWasHeld bool
 	var spaceDownFromEvent bool
 	// Handle Space press via event-driven OnKeyWith (KeyAlways, non-repeating) so fast
@@ -706,15 +734,36 @@ func Root(cx *core.Scope) core.Node {
 			// On macOS, sampleFlightInput reads live CoreGraphics HID key state while foreground active,
 			// so Cmd+Shift+5 screen recording or IME Shift toggles can never leave WASD/Shift/Space stuck.
 			in := sampleFlightInput(cx)
-			if !in.space {
-				spaceDownFromEvent = false
-			} else if !spaceWasHeld && !spaceDownFromEvent {
-				cam.onSpacePressed(time.Now(), loadedScene.Load())
+			if tourActiveSig.Get() && jsSim != nil {
+				if in.ahead != 0 || in.side != 0 || in.space || in.shift {
+					tourActiveSig.Set(false)
+				} else {
+					tourTime += dt
+					pos, yawRad, pitchRad, hour, done := jsSim.SampleTour(tourTime)
+					cam.setTourPose(pos, yawRad, pitchRad)
+					hourSig.Set(hour)
+					exposureSig.Set(SampleAtmosphere(hour).Exposure)
+					flyModeSig.Set(true)
+					if done {
+						tourActiveSig.Set(false)
+					}
+				}
+			} else {
+				if !in.space {
+					spaceDownFromEvent = false
+				} else if !spaceWasHeld && !spaceDownFromEvent {
+					cam.onSpacePressed(time.Now(), loadedScene.Load())
+				}
+				spaceWasHeld = in.space
+				nowFlying := cam.step(dt, in.ahead, in.side, in.space, in.shift, in.climb, in.descend, loadedScene.Load())
+				if nowFlying != flyModeSig.Get() {
+					flyModeSig.Set(nowFlying)
+				}
 			}
-			spaceWasHeld = in.space
-			nowFlying := cam.step(dt, in.ahead, in.side, in.space, in.shift, in.climb, in.descend, loadedScene.Load())
-			if nowFlying != flyModeSig.Get() {
-				flyModeSig.Set(nowFlying)
+
+			if jsSim != nil && renderer.megaBatch != nil {
+				poses := jsSim.StepTraffic(dt)
+				renderer.UpdateDynVehicles(poses, jsSim.CarMetas())
 			}
 
 			if dt > 0 && dt < 1.0 {

@@ -134,6 +134,7 @@ type streetScene struct {
 	HighriseInstEnd   int
 	HighriseWorld     math3d.Mat4
 	WalkGrid          *walkableGrid
+	DynVehicles       []dynVehicleProto
 }
 
 func loadSceneConfig(path string) (SceneConfig, error) {

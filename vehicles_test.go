@@ -97,7 +97,7 @@ func TestOneWayFloorAndPassableWalls(t *testing.T) {
 func TestWebVehiclesLoaded(t *testing.T) {
 	sc := &streetScene{}
 	appendWebVehicles(sc)
-	if len(sc.Instances) == 0 {
+	if len(sc.Instances) == 0 && len(sc.DynVehicles) == 0 {
 		t.Skip("vehicle GLBs not present in defaultVehiclesDir")
 	}
 	var hasMetro, hasHeadlamp, hasTaillamp bool
@@ -116,7 +116,52 @@ func TestWebVehiclesLoaded(t *testing.T) {
 	if !hasMetro {
 		t.Fatalf("expected 5500-series metro materials to be loaded")
 	}
+	if len(sc.DynVehicles) != 4 {
+		t.Fatalf("expected 4 dynamic CAD vehicle prototypes, got %d", len(sc.DynVehicles))
+	}
 	if !hasHeadlamp || !hasTaillamp {
 		t.Fatalf("expected CAD road vehicle headlamp/taillamp materials (headlamp=%v taillamp=%v)", hasHeadlamp, hasTaillamp)
+	}
+}
+
+func TestTownJSSimClosedLoopAndTour(t *testing.T) {
+	sim, err := newTownJSSim(defaultTownSimJSPath)
+	if err != nil {
+		t.Fatalf("newTownJSSim failed: %v", err)
+	}
+	metas := sim.CarMetas()
+	if len(metas) != 28 {
+		t.Fatalf("expected 28 closed-loop cars, got %d", len(metas))
+	}
+	p0 := sim.StepTraffic(0.05)
+	var p1 []simCarPose
+	for range 20 {
+		p1 = sim.StepTraffic(0.05)
+	}
+	if len(p0) != len(metas) || len(p1) != len(metas) {
+		t.Fatalf("pose count mismatch: %d, %d vs %d", len(p0), len(p1), len(metas))
+	}
+	moved := 0
+	for i := range p0 {
+		if math.IsNaN(float64(p1[i].Pos.X)) || math.IsNaN(float64(p1[i].Pos.Y)) || math.IsNaN(float64(p1[i].Pos.Z)) {
+			t.Fatalf("car %d has NaN pos: %+v", i, p1[i].Pos)
+		}
+		d := math.Hypot(float64(p1[i].Pos.X-p0[i].Pos.X), float64(p1[i].Pos.Z-p0[i].Pos.Z))
+		if d > 1.0 && d < 25.0 {
+			moved++
+		}
+	}
+	if moved < 20 {
+		t.Fatalf("expected continuous smooth motion for closed-loop cars, only %d/%d moved smoothly", moved, len(p0))
+	}
+
+	pos0, _, _, hour0, done0 := sim.SampleTour(0.0)
+	pos1, _, _, hour1, done1 := sim.SampleTour(11.8)
+	_, _, _, _, doneEnd := sim.SampleTour(sim.TourDuration() + 0.1)
+	if done0 || done1 || !doneEnd {
+		t.Fatalf("unexpected tour done flags: t=0:%v t=11.8:%v end:%v", done0, done1, doneEnd)
+	}
+	if pos0 == pos1 || hour1 <= hour0 {
+		t.Fatalf("expected tour to advance pos and hour: pos0=%+v pos1=%+v hour0=%.2f hour1=%.2f", pos0, pos1, hour0, hour1)
 	}
 }

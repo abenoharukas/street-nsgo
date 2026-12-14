@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -9,6 +10,9 @@ import (
 
 	"github.com/nsgo-dev/game/pkg/gltf"
 	"github.com/nsgo-dev/game/pkg/math3d"
+	"github.com/nsgo-dev/game/pkg/render3d"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/gpu"
 )
 
 const defaultVehiclesDir = "/Users/raku/repos/blender-works/streets/web/vehicles"
@@ -189,8 +193,14 @@ func appendMetroTrains(out *streetScene, glbPath string) {
 	}
 }
 
-// appendRoadTrafficVehicles loads the 4 clean CAD vehicle GLBs and places them
-// along the promenade, NS avenues, and EW cross streets matching road-traffic.js.
+type dynVehicleProto struct {
+	Key       string
+	MeshBase  int
+	BaseInsts []streetInstance
+}
+
+// appendRoadTrafficVehicles loads the 4 clean CAD vehicle GLBs into out.DynVehicles
+// so renderer.go can draw them dynamically as moving instances driven by town-sim.js.
 func appendRoadTrafficVehicles(out *streetScene, dir string) {
 	specs := []struct {
 		key  string
@@ -202,11 +212,6 @@ func appendRoadTrafficVehicles(out *streetScene, dir string) {
 		{"century", "toyota_century_clean.glb"},
 	}
 
-	type carProto struct {
-		meshBase  int
-		baseInsts []streetInstance
-	}
-	protos := make(map[string]carProto, len(specs))
 	for _, s := range specs {
 		p := filepath.Join(dir, s.file)
 		if _, err := os.Stat(p); err != nil {
@@ -216,254 +221,336 @@ func appendRoadTrafficVehicles(out *streetScene, dir string) {
 		if err := appendGLB(tmp, p, math3d.Mat4Identity()); err != nil {
 			continue
 		}
-		// Give headlamps and taillamps subtle emissive glow for dusk/night visibility.
+		// Give headlamps and taillamps subtle emissive glow for dusk/night visibility,
+		// and render vehicle glass as dark glossy tinted glass so the cabin isn't hollow.
 		for mi := range tmp.Materials {
 			nl := strings.ToLower(tmp.Materials[mi].Name)
 			if nl == "headlamp" && tmp.Materials[mi].PBR.Emissive.LenSq() < 0.01 {
 				tmp.Materials[mi].PBR.Emissive = math3d.Vec3{X: 0.95, Y: 0.88, Z: 0.70}
 			} else if nl == "taillamp" && tmp.Materials[mi].PBR.Emissive.LenSq() < 0.01 {
 				tmp.Materials[mi].PBR.Emissive = math3d.Vec3{X: 0.90, Y: 0.12, Z: 0.08}
+			} else if nl == "glass" {
+				tmp.Materials[mi].AlphaMode = "OPAQUE"
+				tmp.Materials[mi].PBR.Alpha = 1.0
+				tmp.Materials[mi].PBR.BaseColor = math3d.Vec3{X: 0.04, Y: 0.06, Z: 0.09}
+				tmp.Materials[mi].PBR.Roughness = 0.08
+				tmp.Materials[mi].PBR.Metallic = 0.25
 			}
 		}
 		baseInsts := append([]streetInstance(nil), tmp.Instances...)
 		tmp.Instances = nil
 		meshBase := len(out.Meshes)
 		appendSubScene(out, tmp)
-		protos[s.key] = carProto{meshBase: meshBase, baseInsts: baseInsts}
+		out.DynVehicles = append(out.DynVehicles, dynVehicleProto{
+			Key:       s.key,
+			MeshBase:  meshBase,
+			BaseInsts: baseInsts,
+		})
 	}
-	if len(protos) == 0 {
+}
+
+const maxDynVehicleInstances = 64
+
+type dynGPUProto struct {
+	key        string
+	vb         *gpu.Buffer
+	ib         *gpu.Buffer
+	indexCount uint32
+	firstInst  uint32
+	instCount  uint32
+}
+
+type dynVehicleRenderer struct {
+	dev      *gpu.Device
+	pipe     *gpu.Pipeline
+	gbufPipe *gpu.Pipeline
+	buf      *gpu.Buffer
+	protos   []dynGPUProto
+	keyMap   map[string]int
+	matBuf   [maxDynVehicleInstances * 64]byte
+}
+
+func (d *dynVehicleRenderer) init(
+	cx *core.Scope,
+	dev *gpu.Device,
+	baseLayouts []*gpu.BindGroupLayout,
+	colorFmt gpu.TextureFormat,
+	depthFmt gpu.TextureFormat,
+	samples int,
+	shaderWGSL string,
+	gbufWGSL string,
+) error {
+	d.dev = dev
+	var err error
+	d.buf, err = dev.CreateBuffer(cx, gpu.BufferDesc{
+		Label:    "street.dyn_models_vb",
+		Usage:    gpu.UsageVertex | gpu.UsageCopyDst,
+		Size:     uint64(maxDynVehicleInstances * 64),
+		Retained: true,
+	})
+	if err != nil {
+		return fmt.Errorf("dyn buf: %w", err)
+	}
+	mod, err := gpu.CompileWGSL(shaderWGSL)
+	if err != nil {
+		return fmt.Errorf("compile dyn wgsl: %w", err)
+	}
+	instVLayout := gpu.VertexBufferLayout{
+		Stride:   64,
+		StepMode: gpu.StepInstance,
+		Attributes: []gpu.VertexAttribute{
+			{Format: gpu.VertexFloat32x4, Offset: 0, Location: 4},
+			{Format: gpu.VertexFloat32x4, Offset: 16, Location: 5},
+			{Format: gpu.VertexFloat32x4, Offset: 32, Location: 6},
+			{Format: gpu.VertexFloat32x4, Offset: 48, Location: 7},
+		},
+	}
+	d.pipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.dyn_vehicles",
+		Layouts:       baseLayouts,
+		Vertex:        gpu.ShaderStage{Module: mod, EntryPoint: "vs_dyn"},
+		Fragment:      gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.StaticBatchVertexLayout(), instVLayout},
+		SampleCount:   samples,
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullBack,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       depthFmt,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    colorFmt,
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create dyn pipeline: %w", err)
+	}
+	gbufMod, err := gpu.CompileWGSL(gbufWGSL)
+	if err != nil {
+		return fmt.Errorf("compile dyn gbuf wgsl: %w", err)
+	}
+	d.gbufPipe, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
+		Label:         "street.dyn_vehicles_gbuf",
+		Layouts:       baseLayouts,
+		Vertex:        gpu.ShaderStage{Module: gbufMod, EntryPoint: "vs_dyn_gbuf"},
+		Fragment:      gpu.ShaderStage{Module: gbufMod, EntryPoint: "fs_anime_gbuf"},
+		VertexBuffers: []gpu.VertexBufferLayout{render3d.StaticBatchVertexLayout(), instVLayout},
+		SampleCount:   1,
+		Primitive: gpu.PrimitiveState{
+			Topology:  gpu.TopologyTriangleList,
+			FrontFace: gpu.FrontCCW,
+			CullMode:  gpu.CullBack,
+		},
+		DepthStencil: &gpu.DepthStencilState{
+			Format:       gpu.FormatDepth32Float,
+			DepthWrite:   true,
+			DepthCompare: gpu.CompareLess,
+		},
+		Targets: []gpu.ColorTargetState{{
+			Format:    gpu.FormatRGBA8Unorm,
+			WriteMask: gpu.ColorWriteAll,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("create dyn gbuf pipeline: %w", err)
+	}
+	return nil
+}
+
+func (d *dynVehicleRenderer) buildProtos(cx *core.Scope, dev *gpu.Device, sc *streetScene) {
+	d.protos = nil
+	d.keyMap = make(map[string]int, len(sc.DynVehicles))
+	if sc == nil || len(sc.DynVehicles) == 0 {
 		return
 	}
-
-	var pool []string
-	if _, ok := protos["nbox"]; ok {
-		pool = append(pool, "nbox", "nbox", "nbox")
-	}
-	if _, ok := protos["r32"]; ok {
-		pool = append(pool, "r32", "r32")
-	}
-	if _, ok := protos["fc3s"]; ok {
-		pool = append(pool, "fc3s", "fc3s")
-	}
-	if _, ok := protos["century"]; ok {
-		pool = append(pool, "century")
-	}
-	if len(pool) == 0 {
-		return
-	}
-
-	type laneSpec struct {
-		kind       string
-		baseCoord  float64
-		dir        float64
-		sMin, sMax float64
-		laneOffset float64
-		yOffset    float64
-		count      int
-	}
-	lanes := []laneSpec{
-		{kind: "promenade", baseCoord: 0, dir: 1, sMin: 150, sMax: 582, laneOffset: 2.15, yOffset: 0.105, count: 4},
-		{kind: "promenade", baseCoord: 0, dir: -1, sMin: 150, sMax: 582, laneOffset: 2.15, yOffset: 0.105, count: 4},
-	}
-	for _, ax := range []float64{-182, 182} {
-		lanes = append(lanes,
-			laneSpec{kind: "ns", baseCoord: ax, dir: 1, sMin: 70, sMax: 530, laneOffset: 1.9, yOffset: 0.10, count: 2},
-			laneSpec{kind: "ns", baseCoord: ax, dir: -1, sMin: 70, sMax: 530, laneOffset: 1.9, yOffset: 0.10, count: 2},
-		)
-	}
-	for _, az := range []float64{232, 324, 436} {
-		lanes = append(lanes,
-			laneSpec{kind: "ew", baseCoord: az, dir: 1, sMin: -200, sMax: 200, laneOffset: 1.9, yOffset: 0.096, count: 2},
-			laneSpec{kind: "ew", baseCoord: az, dir: -1, sMin: -200, sMax: 200, laneOffset: 1.9, yOffset: 0.096, count: 2},
-		)
-	}
-
-	rngState := uint32(1337 + 911)
-	nextRnd := func() float64 {
-		rngState = rngState*1664525 + 1013904223
-		return float64(rngState) / 4294967296.0
-	}
-
-	for _, lane := range lanes {
-		span := lane.sMax - lane.sMin
-		for i := range lane.count {
-			modelKey := pool[int(nextRnd()*float64(len(pool)))]
-			proto, ok := protos[modelKey]
-			if !ok {
+	for _, vp := range sc.DynVehicles {
+		var vBytes []byte
+		var iBytes []byte
+		var vertOffset uint32
+		for _, bi := range vp.BaseInsts {
+			mid := vp.MeshBase + bi.MeshID
+			if mid < 0 || mid >= len(sc.Meshes) {
 				continue
 			}
-			s := lane.sMin + ((float64(i)+0.18+nextRnd()*0.55)/float64(lane.count))*span
-			if s < lane.sMin+1 {
-				s = lane.sMin + 1
-			} else if s > lane.sMax-1 {
-				s = lane.sMax - 1
-			}
-
-			var x, z, tx, tz, yaw float64
-			switch lane.kind {
-			case "promenade":
-				z = s
-				x = suzuranPromenadeCenterX(z)
-				roadYaw := suzuranPromenadeYaw(z)
-				tx, tz = math.Sin(roadYaw), math.Cos(roadYaw)
-				yaw = roadYaw
-				if lane.dir < 0 {
-					yaw += math.Pi
+			sm := sc.Meshes[mid]
+			for _, p := range sm.Primitives {
+				if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
+					continue
 				}
-			case "ns":
-				z = s
-				x = suzuranSecondaryAvenueX(lane.baseCoord, z)
-				roadYaw := suzuranSecondaryAvenueYaw(lane.baseCoord, z)
-				tx, tz = math.Sin(roadYaw), math.Cos(roadYaw)
-				yaw = roadYaw
-				if lane.dir < 0 {
-					yaw += math.Pi
+				mat := sc.Materials[p.MaterialID]
+				if mat.AlphaMode == "BLEND" {
+					continue
 				}
-			case "ew":
-				x = s
-				z = suzuranEwAvenueZ(lane.baseCoord, x)
-				roadAngle := suzuranEwAvenueAngle(lane.baseCoord, x)
-				tx, tz = math.Cos(roadAngle), math.Sin(roadAngle)
-				if lane.dir > 0 {
-					yaw = math.Pi*0.5 - roadAngle
+				slot := float32(min(p.MaterialID+1, render3d.MaxStaticPaletteSlots-1))
+				pos := p.Mesh.Positions
+				nrm := p.Mesh.Normals
+				uv := p.Mesh.UVs
+				idx := p.Mesh.Indices
+				if len(pos) == 0 {
+					continue
+				}
+				for vi, lp := range pos {
+					wp := bi.World.TransformPoint(lp)
+					wn := math3d.Vec3{X: 0, Y: 1, Z: 0}
+					if vi < len(nrm) {
+						origin := math3d.Vec3{X: bi.World[12], Y: bi.World[13], Z: bi.World[14]}
+						v := bi.World.TransformPoint(nrm[vi]).Sub(origin)
+						if l := v.Len(); l > 1e-6 {
+							wn = v.Scale(1.0 / l)
+						}
+					}
+					var tc math3d.Vec2
+					if vi < len(uv) {
+						tc = uv[vi]
+					}
+					var f9 [9]float32
+					f9[0], f9[1], f9[2] = wp.X, wp.Y, wp.Z
+					f9[3], f9[4], f9[5] = wn.X, wn.Y, wn.Z
+					f9[6], f9[7] = tc.X, tc.Y
+					f9[8] = slot
+					for _, fv := range f9 {
+						var b4 [4]byte
+						binary.LittleEndian.PutUint32(b4[:], math.Float32bits(fv))
+						vBytes = append(vBytes, b4[:]...)
+					}
+				}
+				if len(idx) > 0 {
+					for _, ii := range idx {
+						var b4 [4]byte
+						binary.LittleEndian.PutUint32(b4[:], vertOffset+ii)
+						iBytes = append(iBytes, b4[:]...)
+					}
 				} else {
-					yaw = -math.Pi*0.5 - roadAngle
+					for ii := range uint32(len(pos)) {
+						var b4 [4]byte
+						binary.LittleEndian.PutUint32(b4[:], vertOffset+ii)
+						iBytes = append(iBytes, b4[:]...)
+					}
 				}
+				vertOffset += uint32(len(pos))
 			}
+		}
+		if len(vBytes) == 0 || len(iBytes) == 0 {
+			continue
+		}
+		vb, err := dev.CreateBuffer(cx, gpu.BufferDesc{
+			Label:    "street.dyn_vb_" + vp.Key,
+			Usage:    gpu.UsageVertex,
+			Data:     vBytes,
+			Retained: true,
+		})
+		if err != nil {
+			continue
+		}
+		ib, err := dev.CreateBuffer(cx, gpu.BufferDesc{
+			Label:    "street.dyn_ib_" + vp.Key,
+			Usage:    gpu.UsageIndex,
+			Data:     iBytes,
+			Retained: true,
+		})
+		if err != nil {
+			continue
+		}
+		d.keyMap[vp.Key] = len(d.protos)
+		d.protos = append(d.protos, dynGPUProto{
+			key:        vp.Key,
+			vb:         vb,
+			ib:         ib,
+			indexCount: uint32(len(iBytes) / 4),
+		})
+	}
+}
 
-			off := lane.dir * lane.laneOffset
-			cx := x + off*tz
-			cz := z - off*tx
-			cy := suzuranTerrainHeightAt(cx, cz) + lane.yOffset
-
-			fx, fz := math.Sin(yaw), math.Cos(yaw)
-			rx, rz := math.Cos(yaw), -math.Sin(yaw)
-			const d = 1.1
-			dhF := suzuranTerrainHeightAt(cx+fx*d, cz+fz*d) - suzuranTerrainHeightAt(cx-fx*d, cz-fz*d)
-			dhR := suzuranTerrainHeightAt(cx+rx*d, cz+rz*d) - suzuranTerrainHeightAt(cx-rx*d, cz-rz*d)
-			pitch := -math.Atan2(dhF, 2*d)
-			roll := math.Atan2(dhR, 2*d)
-
-			qYaw := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, float32(yaw))
-			qPitch := math3d.QuatFromAxisAngle(math3d.Vec3{X: 1, Y: 0, Z: 0}, float32(pitch))
-			qRoll := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 0, Z: 1}, float32(roll))
-			rot := qYaw.Mul(qPitch).Mul(qRoll)
-			world := math3d.TRS(
-				math3d.Vec3{X: float32(cx), Y: float32(cy), Z: float32(cz)},
-				rot,
-				math3d.Vec3{X: 1, Y: 1, Z: 1},
-			)
-			appendVehicleInstances(out, proto.meshBase, proto.baseInsts, world)
+func (d *dynVehicleRenderer) update(poses []simCarPose, metas []simCarMeta) {
+	if d.dev == nil || d.buf == nil || len(d.protos) == 0 || len(poses) == 0 {
+		return
+	}
+	for i := range d.protos {
+		d.protos[i].firstInst = 0
+		d.protos[i].instCount = 0
+	}
+	var buckets [8][]math3d.Mat4
+	n := min(len(poses), len(metas))
+	for i := range n {
+		pi, ok := d.keyMap[metas[i].ModelKey]
+		if !ok || pi >= len(buckets) {
+			continue
+		}
+		p := poses[i]
+		qYaw := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 1, Z: 0}, p.Yaw)
+		qPitch := math3d.QuatFromAxisAngle(math3d.Vec3{X: 1, Y: 0, Z: 0}, p.Pitch)
+		qRoll := math3d.QuatFromAxisAngle(math3d.Vec3{X: 0, Y: 0, Z: 1}, p.Roll)
+		rot := qYaw.Mul(qPitch).Mul(qRoll)
+		m := math3d.TRS(p.Pos, rot, math3d.Vec3{X: 1, Y: 1, Z: 1})
+		buckets[pi] = append(buckets[pi], m)
+	}
+	cursor := uint32(0)
+	for pi := range d.protos {
+		list := buckets[pi]
+		if len(list) == 0 {
+			continue
+		}
+		avail := uint32(maxDynVehicleInstances) - cursor
+		cnt := min(uint32(len(list)), avail)
+		d.protos[pi].firstInst = cursor
+		d.protos[pi].instCount = cnt
+		for j := range cnt {
+			m := list[j]
+			off := int(cursor+j) * 64
+			for k := range 16 {
+				binary.LittleEndian.PutUint32(d.matBuf[off+k*4:], math.Float32bits(m[k]))
+			}
+		}
+		cursor += cnt
+		if cursor >= maxDynVehicleInstances {
+			break
 		}
 	}
+	if cursor > 0 {
+		d.dev.WriteBuffer(d.buf, 0, d.matBuf[:int(cursor)*64])
+	}
 }
 
-func suzuranPromenadeYaw(z float64) float64 {
-	if z <= 136.25 {
-		return 0
+func (d *dynVehicleRenderer) drawWith(pass *gpu.RenderPass, pipe *gpu.Pipeline, camBG *gpu.BindGroup, lights *render3d.GPULightBuffer, palette *render3d.StaticMaterialPalette, whiteBG *gpu.BindGroup) {
+	if pipe == nil || !pipe.Valid() || d.buf == nil || len(d.protos) == 0 {
+		return
 	}
-	const eps = 0.5
-	return math.Atan2((suzuranPromenadeCenterX(z+eps)-suzuranPromenadeCenterX(z-eps))/(2*eps), 1)
-}
-
-func suzuranSecondaryAvenueX(baseX, z float64) float64 {
-	const toeZ = 136.0
-	const endZ = 598.0
-	absX := math.Abs(baseX)
-	sign := 1.0
-	if baseX < 0 {
-		sign = -1.0
-	}
-	phase := baseX*0.011 + 0.55
-	if baseX >= 0 {
-		phase = baseX*0.011 - 0.35
-	}
-	hillBlend := walkSmoothstep(toeZ-28, toeZ+88, z)
-	uLow := walkClamp01((z - (-716)) / (toeZ - (-716)))
-	lowS := -math.Sin(uLow*math.Pi*2.0+phase*0.5)*0.78 + math.Sin(uLow*math.Pi*1.0+phase)*0.22
-	lowAmp := 22.0
-	lowBias := 0.0
-	if absX < 250 {
-		lowAmp = 7.2
-	} else if absX < 520 {
-		lowAmp = 6.2
-		lowBias = sign * 3.0
-	}
-	u := walkClamp01((z - toeZ) / (endZ - toeZ))
-	env := walkSmoothstep(0.0, 0.12, u) * (1.0 - 0.12*walkSmoothstep(0.88, 1.0, u))
-	hillS := -math.Sin(u*math.Pi*1.85+phase*0.45)*(1.0-0.16*u) + 0.24*math.Sin(u*math.Pi*0.95-phase*0.4)
-	hillAmp := 26.0
-	promCoupling := 0.12
-	if absX < 250 {
-		hillAmp = 21.0
-		promCoupling = 0.35
-	} else if absX < 520 {
-		hillAmp = 24.0
-		promCoupling = 0.22
-	}
-	lowOff := lowBias + lowAmp*lowS
-	hillOff := env*hillAmp*hillS + suzuranPromenadeCenterX(z)*promCoupling
-	return baseX + lowOff*(1.0-hillBlend) + hillOff*hillBlend
-}
-
-func suzuranSecondaryAvenueYaw(baseX, z float64) float64 {
-	const eps = 0.5
-	return math.Atan2((suzuranSecondaryAvenueX(baseX, z+eps)-suzuranSecondaryAvenueX(baseX, z-eps))/(2*eps), 1)
-}
-
-func suzuranEwAvenueZ(baseZ, x float64) float64 {
-	u := walkClamp01((x + 604) / 1208)
-	drift := math.Mod(baseZ, 197) * 0.0022
-	sCurve := -math.Sin(u*math.Pi*2.05+drift)*0.82 + math.Sin(u*math.Pi*3.6-drift*1.4)*0.18
-	if baseZ > 180 {
-		amp := 19.5
-		if baseZ >= 580 {
-			amp = 15.5
+	anyActive := false
+	for i := range d.protos {
+		if d.protos[i].instCount > 0 {
+			anyActive = true
+			break
 		}
-		return baseZ + amp*sCurve
 	}
-	if baseZ >= 136 {
-		return baseZ + 4.0 + 5.2*sCurve
+	if !anyActive {
+		return
 	}
-	return baseZ + 10.0*sCurve
+	pass.SetPipeline(pipe)
+	pass.SetBindGroup(render3d.CameraGroup, camBG)
+	lights.Bind(pass)
+	palette.Bind(pass, render3d.PBRDrawGroup)
+	pass.SetBindGroup(baseColorGroup, whiteBG)
+	pass.SetVertexBuffer(1, d.buf, 0)
+	for i := range d.protos {
+		pr := &d.protos[i]
+		if pr.instCount == 0 {
+			continue
+		}
+		pass.SetVertexBuffer(0, pr.vb, 0)
+		pass.SetIndexBuffer(pr.ib, gpu.IndexUint32, 0)
+		pass.DrawIndexedInstanced(pr.indexCount, pr.instCount, 0, 0, pr.firstInst)
+	}
 }
 
-func suzuranEwAvenueAngle(baseZ, x float64) float64 {
-	const eps = 0.5
-	return math.Atan2((suzuranEwAvenueZ(baseZ, x+eps)-suzuranEwAvenueZ(baseZ, x-eps))/(2*eps), 1)
+func (d *dynVehicleRenderer) draw(pass *gpu.RenderPass, camBG *gpu.BindGroup, lights *render3d.GPULightBuffer, palette *render3d.StaticMaterialPalette, whiteBG *gpu.BindGroup) {
+	d.drawWith(pass, d.pipe, camBG, lights, palette, whiteBG)
 }
 
-func suzuranTerrainHeightAt(x, z float64) float64 {
-	const toeZ = 136.0
-	const crestZ = 588.0
-	const peakY = 54.0
-	if z <= toeZ {
-		return 0
-	}
-	var hz float64
-	if z <= crestZ {
-		u := walkClamp01((z - toeZ) / (crestZ - toeZ))
-		s := u * u * (3 - 2*u)
-		profile := 0.66*math.Pow(u, 1.80) + 0.34*s
-		toe := walkSmoothstep(0.0, 0.08, u)
-		hz = peakY * profile * (0.20 + 0.80*toe)
-	} else {
-		crestSpan := math.Max(crestZ+172.0, 760.0)
-		crest := 2.4 * walkSmoothstep(crestZ, crestSpan, z)
-		southFade := 1.0 - walkSmoothstep(math.Max(1020.0, crestSpan+260.0), 2150.0, z)
-		hz = (peakY + crest) * southFade
-	}
-	absX := math.Abs(x)
-	envX := 1.0 - walkSmoothstep(575.0, 1380.0, absX)
-	if hz <= 1e-5 || envX <= 1e-5 {
-		return 0
-	}
-	dProm := math.Abs(x - suzuranPromenadeCenterX(z))
-	bench := walkSmoothstep(20.0, 48.0, dProm)
-	flankFade := 1.0 - walkSmoothstep(610.0, 960.0, absX)
-	zRamp := walkSmoothstep(toeZ, toeZ+92.0, z)
-	undul := bench * flankFade * zRamp * (2.2*math.Cos(x*0.0052) + 1.25*math.Sin(x*0.0125+z*0.0075))
-	return math.Max(0, (hz+undul)*envX)
+func (d *dynVehicleRenderer) drawGBuf(pass *gpu.RenderPass, camBG *gpu.BindGroup, lights *render3d.GPULightBuffer, palette *render3d.StaticMaterialPalette, whiteBG *gpu.BindGroup) {
+	d.drawWith(pass, d.gbufPipe, camBG, lights, palette, whiteBG)
 }
-
-var _ = fmt.Sprintf

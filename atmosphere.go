@@ -2128,7 +2128,7 @@ fn eval_street_lights(
 				}
 
 				let atten_diff = win * phys * dir_mask;
-				if (atten_diff > 0.0004 && (ndotl_w > 0.001 || is_shop)) {
+				if (atten_diff > 0.0004 && ndotl_w > 0.001) {
 					let vis = eval_voxel_visibility(world_pos, n, Lgt.pos_rad.xyz, d);
 					let h_vec = normalize(view_dir + l_dir);
 					let ndoth = max(dot(n, h_vec), 0.0);
@@ -2136,7 +2136,8 @@ fn eval_street_lights(
 					let d_ggx = min(a2 / max(3.14159265 * denom * denom, 0.015), 16.0);
 					let spec = f_schlick * (d_ggx * 0.16 * max(ndotl, 0.0));
 					let diff = kd_color * (ndotl_w * 0.52);
-					let shop_bounce = select(vec3<f32>(0.0, 0.0, 0.0), (kd_color * 0.28 + vec3<f32>(0.020, 0.015, 0.011)) * win, is_shop);
+					let front_mask = smoothstep(-0.15, 0.15, ndotl);
+					let shop_bounce = select(vec3<f32>(0.0, 0.0, 0.0), (kd_color * 0.28 + vec3<f32>(0.020, 0.015, 0.011)) * (win * front_mask), is_shop);
 					acc = acc + Lgt.color_kind.rgb * ((diff + shop_bounce + spec) * (atten_diff * vis));
 				}
 			}
@@ -2938,7 +2939,8 @@ fn voxel_is_solid(p: vec3<f32>) -> bool {
 }
 
 fn eval_voxel_visibility(world_pos: vec3<f32>, surface_n: vec3<f32>, light_pos: vec3<f32>, dist_to_light: f32) -> f32 {
-	if (dist_to_light <= 2.6) {
+	let in_front = dot(surface_n, light_pos - world_pos) > 0.0;
+	if (in_front && dist_to_light <= 1.8) {
 		return 1.0;
 	}
 	// Offset ray start along the camera-facing surface normal so horizontal floors, planter curbs,
@@ -2946,14 +2948,14 @@ fn eval_voxel_visibility(world_pos: vec3<f32>, surface_n: vec3<f32>, light_pos: 
 	let start_pos = world_pos + surface_n * min(1.08, dist_to_light * 0.32);
 	let seg = light_pos - start_pos;
 	let seg_len = length(seg);
-	if (seg_len <= 2.2) {
+	if (in_front && seg_len <= 1.6) {
 		return 1.0;
 	}
-	let dir = seg / seg_len;
+	let dir = seg / max(seg_len, 0.001);
 	let t0 = 0.90;
 	let t1 = seg_len - 1.65;
 	if (t1 <= t0) {
-		return 1.0;
+		return select(0.35, 1.0, in_front);
 	}
 	let span = t1 - t0;
 	var hits: u32 = 0u;
@@ -2964,11 +2966,19 @@ fn eval_voxel_visibility(world_pos: vec3<f32>, surface_n: vec3<f32>, light_pos: 
 		if (voxel_is_solid(start_pos + dir * t)) {
 			hits = hits + 1u;
 			if (hits >= 2u) {
-				return 0.08;
+				let ray_vis = 0.08;
+				if (in_front) {
+					return mix(1.0, ray_vis, smoothstep(1.8, 3.0, dist_to_light));
+				}
+				return ray_vis;
 			}
 		}
 	}
-	return select(1.0, 0.35, hits == 1u);
+	let ray_vis = select(1.0, 0.35, hits == 1u);
+	if (in_front) {
+		return mix(1.0, ray_vis, smoothstep(1.8, 3.0, dist_to_light));
+	}
+	return ray_vis;
 }
 `
 

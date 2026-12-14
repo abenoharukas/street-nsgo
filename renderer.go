@@ -104,26 +104,7 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>, front_facing: bool) -> 
 	}
 	let stack_occ = eval_stack_interior_occlusion(in.world_pos, geom_n);
 	let eff_shadow = mix(shadow_vis, 1.0, night_t * 0.85);
-	let ibl_rough = mix(eff_rough, max(eff_rough, 0.28), dw.damp * 0.65);
 
-	let direct_lit = shade_pbr_shadowed(
-		in.world_pos,
-		eff_normal,
-		view_dir,
-		eff_base,
-		eff_metal,
-		eff_rough,
-		eff_shadow * stack_occ,
-	);
-	let ibl_raw = eval_hemisphere_ibl(
-		eff_normal,
-		view_dir,
-		eff_base,
-		eff_metal,
-		ibl_rough,
-	) * mix(stack_occ, 1.0, 0.16);
-	let ibl_luma = dot(ibl_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
-	let ibl_lit = mix(ibl_raw, vec3<f32>(ibl_luma * 0.96, ibl_luma * 0.98, ibl_luma * 1.04), dw.damp * 0.55);
 	let stack_lit = eval_stack_lights(
 		in.world_pos,
 		mapped_n,
@@ -188,6 +169,26 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>, front_facing: bool) -> 
 		);
 	}
 
+	let ibl_rough = mix(eff_rough, max(eff_rough, 0.28), dw.damp * 0.65);
+	let direct_lit = shade_pbr_shadowed(
+		in.world_pos,
+		eff_normal,
+		view_dir,
+		eff_base,
+		eff_metal,
+		eff_rough,
+		eff_shadow * stack_occ,
+	);
+	let ibl_raw = eval_hemisphere_ibl(
+		eff_normal,
+		view_dir,
+		eff_base,
+		eff_metal,
+		ibl_rough,
+	) * mix(stack_occ, 1.0, 0.16);
+	let ibl_luma = dot(ibl_raw, vec3<f32>(0.2126, 0.7152, 0.0722));
+	let ibl_lit = mix(ibl_raw, vec3<f32>(ibl_luma * 0.96, ibl_luma * 0.98, ibl_luma * 1.04), dw.damp * 0.55);
+
 	var lit = direct_lit + ibl_lit + stack_lit + street_lit + corridor_gi + house_lit + em_soft;
 	lit = apply_aerial_fog(lit, dist, view_dir);
 
@@ -202,6 +203,36 @@ fn shade_street_surface(in: VertexOut, texel: vec4<f32>, front_facing: bool) -> 
 // streetShaderWGSL has NO discard so Apple Silicon hardware Early-Z & TBDR Hidden-Surface Removal
 // run at full speed across all 99% solid opaque meshes.
 var streetShaderWGSL = streetShaderCommonWGSL + streetLitHelperWGSL + `
+@fragment
+fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+	let texel = textureSample(base_tex, base_samp, in.uv);
+	return shade_street_surface(in, texel, front_facing);
+}
+`
+
+var streetDynShaderWGSL = streetShaderCommonWGSL + `
+struct DynInstanceIn {
+	@location(4) m0: vec4<f32>,
+	@location(5) m1: vec4<f32>,
+	@location(6) m2: vec4<f32>,
+	@location(7) m3: vec4<f32>,
+}
+
+@vertex
+fn vs_dyn(in: VertexIn, inst: DynInstanceIn) -> VertexOut {
+	var out: VertexOut;
+	let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+	let wp = m * vec4<f32>(in.pos, 1.0);
+	let wn = (m * vec4<f32>(in.normal, 0.0)).xyz;
+	let entry = static_palette_entry(in.mat_id);
+	out.clip = apply_depth_layer(camera.view_proj * wp, camera.proj, static_palette_depth_layer(entry));
+	out.world_pos = wp.xyz;
+	out.world_normal = wn;
+	out.uv = in.uv;
+	out.mat_id = in.mat_id;
+	return out;
+}
+` + streetLitHelperWGSL + `
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 	let texel = textureSample(base_tex, base_samp, in.uv);
@@ -951,17 +982,21 @@ type Renderer struct {
 	lastSSRVP     math3d.Mat4
 
 	// Cached frustum + DetailTier + Hi-Z occlusion draw lists via render3d.StaticMegaBatch.
-	visCacheReady bool
-	lastVisPos    math3d.Vec3
-	lastVisFwd    math3d.Vec3
-	lastVisW      uint32
-	lastVisH      uint32
-	visSet        render3d.StaticVisibleSet
-	cachedWetGnd  []int
+	visCacheReady  bool
+	animeVisReady  bool
+	lastVisPos     math3d.Vec3
+	lastVisFwd     math3d.Vec3
+	lastVisW       uint32
+	lastVisH       uint32
+	visSet         render3d.StaticVisibleSet
+	animeVisSet    render3d.StaticVisibleSet
+	activeOccCache *render3d.OcclusionBuffer
+	cachedWetGnd   []int
 
 	gpuTexs             []*render3d.GPUTexture
 	pairBGs             map[texPairKey]*gpu.BindGroup
 	megaBatch           *render3d.StaticMegaBatch
+	dyn                 dynVehicleRenderer
 	drawTexGroups       []*gpu.BindGroup
 	shadowGrid          *render3d.StaticShadowGrid
 	ssrRayGrid          *render3d.StaticDepthGrid
@@ -1289,7 +1324,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	sceneDepthFmt := r.msaa.DepthFormat()
 	sceneSamples := r.msaa.SampleCount()
 	staticVLayout := []gpu.VertexBufferLayout{render3d.StaticBatchVertexLayout()}
-	if err := r.anime.init(cx, dev, layouts, sceneColorFmt); err != nil {
+	if err := r.anime.init(cx, dev, layouts); err != nil {
 		return fmt.Errorf("init anime pipeline: %w", err)
 	}
 
@@ -1317,6 +1352,9 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	})
 	if err != nil {
 		return fmt.Errorf("create pipeline: %w", err)
+	}
+	if err := r.dyn.init(cx, dev, layouts, sceneColorFmt, sceneDepthFmt, sceneSamples, streetDynShaderWGSL, animeDynGBufWGSL); err != nil {
+		return fmt.Errorf("init dyn vehicles: %w", err)
 	}
 	r.pipeDouble, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
 		Label:         "street.lit_pbr_double",
@@ -1645,6 +1683,9 @@ func (r *Renderer) AttachScene(sc *streetScene) {
 	r.shadowGrid = nil
 	r.shadowReady = false
 	r.shadowLogged = false
+	r.visCacheReady = false
+	r.animeVisReady = false
+	r.activeOccCache = nil
 	r.nextTex = 0
 	r.uploadDone = false
 
@@ -1855,6 +1896,10 @@ const (
 	streetCatFoliage
 	streetCatFlower
 	streetCatVehicle
+	streetCatHeroTower
+	streetCatDistantSprawl
+	streetCatTerrain
+	streetCatFlatOverlay
 )
 
 var streetCategoryMaxDist = []float32{
@@ -1863,6 +1908,25 @@ var streetCategoryMaxDist = []float32{
 	145, // streetCatFoliage
 	75,  // streetCatFlower
 	150, // streetCatVehicle
+	0,   // streetCatHeroTower
+	0,   // streetCatDistantSprawl
+	0,   // streetCatTerrain
+	0,   // streetCatFlatOverlay
+}
+
+// animeGBufCategoryMaxDist limits the 1x outline G-Buffer pass to the <=360m ink horizon
+// and skips flat coplanar ground decals (which produce zero 3D silhouette or normal-crease ink)
+// while keeping terrain ("ground") so hillsides depth-occlude buildings behind them.
+var animeGBufCategoryMaxDist = []float32{
+	410,  // streetCatStructural (36x64m cells; >365m cells also culled by gbufCam far plane)
+	440,  // streetCatWetGround (72x128m cells)
+	145,  // streetCatFoliage
+	75,   // streetCatFlower
+	150,  // streetCatVehicle
+	620,  // streetCatHeroTower (256x256m cells; exact 365m AABB cull via gbufCam far plane)
+	520,  // streetCatDistantSprawl (180..240m cells; exact 365m AABB cull via gbufCam far plane)
+	0,    // streetCatTerrain ("ground" + map-wide 3D viaducts, frustum-tested against 365m gbufCam)
+	0.01, // streetCatFlatOverlay (flat coplanar road/lot decals: skipped in anime_gbuf)
 }
 
 // buildMaterialPaletteAndBatches delegates material palette packing and 64 MiB spatial mega-batching
@@ -1894,7 +1958,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			customTag = float32(wMode)
 		} else {
 			animeKind := classifyAnimeMaterialKind(sm.Name, isTowerMat, isWetMat)
-			customTag = customTag + float32(animeKind)*8.0
+			customTag = render3d.PackAnimeCustomTag(animeKind, customTag)
 		}
 		if !isTowerMat {
 			nl := strings.ToLower(sm.Name)
@@ -1964,10 +2028,14 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			pipeKind := render3d.StaticPipeOpaque
 			cat := streetCatStructural
 			var flags render3d.StaticBatchFlags
+			var cellX, cellZ float32
 			if isTower {
-				flags |= render3d.StaticFlagPinned
+				cat = streetCatHeroTower
+				flags |= render3d.StaticFlagSkipOcclusion
+				cellX, cellZ = 256.0, 256.0
 			}
 
+			nl := ""
 			if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
 				slot = uint16(min(p.MaterialID+1, render3d.MaxStaticPaletteSlots-1))
 				mat := r.scene.Materials[p.MaterialID]
@@ -1977,7 +2045,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 					T2: int32(mat.NormalTexIdx),
 					T3: int32(mat.MRTexIdx),
 				}
-				nl := strings.ToLower(mat.Name)
+				nl = strings.ToLower(mat.Name)
 				if mat.AlphaMode == "BLEND" {
 					if strings.Contains(nl, "halo") || strings.Contains(nl, "glow") {
 						pipeKind = render3d.StaticPipeAdditive
@@ -1997,34 +2065,52 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 				}
 				if !isTower {
 					isWet := (pipeKind == render3d.StaticPipeOpaque || pipeKind == render3d.StaticPipeDoubleSided) && isWetCoatSurface(nl)
-					if isWet {
+					isFlatOverlay := !isWet && (nl == "distant_road_asphalt" || nl == "distant_urban_ground" ||
+						nl == "road_paint" || nl == "road_tomare" || nl == "lot_pad" || nl == "asphalt_apron")
+					if nl == "ground" {
+						cat = streetCatTerrain
+					} else if isWet {
 						cat = streetCatWetGround
 						flags |= render3d.StaticFlagSkipOcclusion | render3d.StaticFlagUser0
+					} else if isFlatOverlay {
+						cat = streetCatFlatOverlay
 					} else if strings.Contains(nl, "flower") {
 						cat = streetCatFlower
 					} else if strings.Contains(nl, "foliage") || strings.Contains(nl, "hedge") || strings.Contains(nl, "tree_trunk") {
 						cat = streetCatFoliage
 					} else if strings.Contains(nl, "kei_car") || strings.Contains(nl, "car_") {
 						cat = streetCatVehicle
+					} else if strings.HasPrefix(nl, "distant_") {
+						cat = streetCatDistantSprawl
 					}
 				}
 			}
 
-			var cellX, cellZ float32
 			if !isTower {
 				wmin, wmax := transformAABB(inst.World, p.LocalMin, p.LocalMax)
 				spanX := wmax.X - wmin.X
 				spanZ := wmax.Z - wmin.Z
-				nl := ""
-				if p.MaterialID >= 0 && p.MaterialID < len(r.scene.Materials) {
-					nl = strings.ToLower(r.scene.Materials[p.MaterialID].Name)
-				}
-				if spanX > 800.0 || spanZ > 800.0 || wmin.X < -2400.0 || wmax.X > 2400.0 || wmin.Z < -2400.0 || wmax.Z > 2400.0 {
+				if nl == "ground" {
 					cellX, cellZ = 24000.0, 24000.0
 					flags |= render3d.StaticFlagPinned
-				} else if wmin.X < -620.0 || wmax.X > 620.0 || wmin.Z < -740.0 || wmax.Z > 720.0 {
-					cellX, cellZ = 360.0, 360.0
+				} else if spanX > 800.0 || spanZ > 800.0 {
+					cellX, cellZ = 24000.0, 24000.0
 					flags |= render3d.StaticFlagSkipOcclusion
+					if cat != streetCatFlatOverlay {
+						cat = streetCatTerrain
+					}
+				} else if wmin.X < -2400.0 || wmax.X > 2400.0 || wmin.Z < -2400.0 || wmax.Z > 2400.0 {
+					cellX, cellZ = 1200.0, 1200.0
+					flags |= render3d.StaticFlagSkipOcclusion
+					if cat == streetCatStructural {
+						cat = streetCatTerrain
+					}
+				} else if wmin.X < -620.0 || wmax.X > 620.0 || wmin.Z < -740.0 || wmax.Z > 720.0 {
+					cellX, cellZ = 240.0, 240.0
+					flags |= render3d.StaticFlagSkipOcclusion
+					if cat == streetCatStructural {
+						cat = streetCatDistantSprawl
+					}
 				} else if strings.HasPrefix(nl, "distant_") {
 					cellX, cellZ = 180.0, 180.0
 					flags |= render3d.StaticFlagSkipOcclusion
@@ -2070,6 +2156,7 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		return
 	}
 	r.megaBatch = mega
+	r.dyn.buildProtos(r.cx, r.dev, r.scene)
 	draws := mega.Draws()
 	r.drawTexGroups = make([]*gpu.BindGroup, len(draws))
 	for i := range draws {
@@ -2082,6 +2169,8 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		})
 	}
 	r.visCacheReady = false
+	r.animeVisReady = false
+	r.activeOccCache = nil
 }
 
 func extractStreetEmissiveNodes(sc *streetScene, streetInsts []streetInstance, cellScale float32) []streetLightNode {
@@ -2729,6 +2818,10 @@ func (r *Renderer) buildOccluders(cellSize float32) int {
 }
 
 // Draw renders CSM shadows, the 3D sky dome, visible street drawables, and PostStack3D (SSAO + Bloom).
+func (r *Renderer) UpdateDynVehicles(poses []simCarPose, metas []simCarMeta) {
+	r.dyn.update(poses, metas)
+}
+
 func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, exposure float32, fogEnabled, shadowsEnabled, postFXEnabled, rainEnabled bool) {
 	if r.pipe == nil || !r.pipe.Valid() || frame == nil || r.post == nil || !r.post.Valid() || r.msaa == nil || !r.msaa.Valid() {
 		return
@@ -2953,6 +3046,8 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 				}
 			}
 
+			r.activeOccCache = activeOcc
+			r.animeVisReady = false
 			r.lastOccCulled = r.visSet.Stats.OcclusionCulled
 			r.lastOccCulledTris = r.visSet.Stats.OcclusionCulledTris
 			r.lastOccMs = float64(time.Since(tOcc0).Microseconds()) / 1000.0
@@ -2963,6 +3058,25 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			r.lastVisH = rh
 		} else {
 			r.lastOccMs = 0
+		}
+
+		if r.AnimeMode && !r.animeVisReady {
+			fovy := cam.Projection.FOVY
+			if fovy <= 0.01 {
+				fovy = 52.0 * math.Pi / 180.0
+			}
+			gbufNear := max(cam.Projection.Near, 0.1)
+			gbufCam := cam
+			gbufCam.Projection = scene3d.PerspectiveProjection(fovy, aspect, gbufNear, 365.0)
+			r.megaBatch.FilterVisible(render3d.StaticCullParams{
+				ViewProj:        gbufCam.ViewProj(),
+				Eye:             cam.Pos,
+				CategoryMaxDist: animeGBufCategoryMaxDist,
+				MinScreenRatio:  0.011,
+				MinScreenDist:   55.0,
+				Occluder:        r.activeOccCache,
+			}, &r.animeVisSet)
+			r.animeVisReady = true
 		}
 	}
 
@@ -3047,8 +3161,6 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 		return
 	}
 
-	r.skyDome.Draw(pass)
-
 	if r.uploadDone && len(draws) > 0 && r.palette.Valid() {
 		drawn := 0
 		mainTris := 0
@@ -3075,16 +3187,22 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 		}
 		drawBucket(r.pipe, opaqueList)
+		r.dyn.draw(pass, r.camBuf.BindGroup(), r.lights, r.palette, r.whiteBG)
 		drawBucket(r.pipeDouble, doubleList)
 		drawBucket(r.maskPipe, maskList)
 		drawBucket(r.lanternPipe, lanternList)
 		drawBucket(r.lampPipe, lampList)
 		drawBucket(r.windowPipe, windowList)
+		// Defer SkyDome after all depth-writing opaque/cutout buckets (and before alpha/additive glazing)
+		// so hardware Early-Z / Apple Silicon TBDR skips volumetric cloud raymarching on occluded pixels.
+		r.skyDome.Draw(pass)
 		drawBucket(r.alphaPipe, alphaList)
 		drawBucket(r.blendPipe, additiveList)
 		r.lastDrawn = drawn
 		r.lastTotal = len(draws)
 		r.lastMainTris = mainTris
+	} else {
+		r.skyDome.Draw(pass)
 	}
 
 	if rainEnabled {
@@ -3145,95 +3263,55 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 		}
 	}
-	// 1980s Gouache + Cel-Anime dual-track post pipeline (1x G-Buffer -> Colored-Pencil / 12fps Line-Boil Ink -> Rostrum Stand Film Halation).
+	// 1980s Gouache + Cel-Anime dual-track post pipeline: render 1x style G-Buffer and configure PostStack3D's built-in AnimePostPass.
 	if r.AnimeMode && r.uploadDone && rw > 0 && rh > 0 &&
-		r.anime.ensureTargets(r.cx, r.dev, rw, rh, r.msaa.ColorFormat(), postSrc, r.ssrLinearSamp, r.ssrPointSamp) {
-		gp := frame.BeginRenderPass(gpu.RenderPassDesc{
-			Label: "street.anime_gbuf",
-			ColorAttachments: []gpu.ColorAttachment{{
-				Texture:    r.anime.gbufRT.Color,
-				LoadOp:     gpu.LoadClear,
-				StoreOp:    gpu.StoreStore,
-				ClearColor: core.RGBA(0x8080ff, 0),
-			}},
-			DepthStencil: &gpu.DepthStencilAttachment{
-				Texture:      r.anime.gbufRT.Depth,
-				DepthLoadOp:  gpu.LoadClear,
-				DepthStoreOp: gpu.StoreStore,
-				ClearDepth:   1.0,
-			},
-		})
-		if gp != nil && len(draws) > 0 && r.palette.Valid() {
-			drawGBuf := func(pipe *gpu.Pipeline, list []int) {
-				if len(list) == 0 || pipe == nil || !pipe.Valid() {
-					return
-				}
-				gp.SetPipeline(pipe)
-				gp.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
-				r.lights.Bind(gp)
-				r.palette.Bind(gp, render3d.PBRDrawGroup)
-				var lastTG *gpu.BindGroup
-				var lastVB, lastIB *gpu.Buffer
-				for _, idx := range list {
-					d := &draws[idx]
-					tg := r.drawTexGroups[idx]
-					if tg != lastTG {
-						gp.SetBindGroup(baseColorGroup, tg)
-						lastTG = tg
+		r.anime.ensureTarget(r.cx, r.dev, rw, rh) {
+		gp := r.anime.gbuf.BeginPass(frame)
+		if gp != nil {
+			if len(draws) > 0 && r.palette.Valid() {
+				drawGBuf := func(pipe *gpu.Pipeline, list []int) {
+					if len(list) == 0 || pipe == nil || !pipe.Valid() {
+						return
 					}
-					d.Draw(gp, &lastVB, &lastIB)
+					gp.SetPipeline(pipe)
+					gp.SetBindGroup(render3d.CameraGroup, r.camBuf.BindGroup())
+					r.lights.Bind(gp)
+					r.palette.Bind(gp, render3d.PBRDrawGroup)
+					var lastTG *gpu.BindGroup
+					var lastVB, lastIB *gpu.Buffer
+					for _, idx := range list {
+						d := &draws[idx]
+						tg := r.drawTexGroups[idx]
+						if tg != lastTG {
+							gp.SetBindGroup(baseColorGroup, tg)
+							lastTG = tg
+						}
+						d.Draw(gp, &lastVB, &lastIB)
+					}
 				}
+				drawGBuf(r.anime.gbufOpaquePipe, r.animeVisSet.DrawsFor(render3d.StaticPipeOpaque))
+				drawGBuf(r.anime.gbufDoublePipe, r.animeVisSet.DrawsFor(render3d.StaticPipeDoubleSided))
+				drawGBuf(r.anime.gbufMaskPipe, r.animeVisSet.DrawsFor(render3d.StaticPipeAlphaMask))
+				drawGBuf(r.anime.gbufMaskPipe, r.animeVisSet.DrawsFor(render3d.StaticPipeCustom0))
+				drawGBuf(r.anime.gbufOpaquePipe, r.animeVisSet.DrawsFor(render3d.StaticPipeCustom1))
+				drawGBuf(r.anime.gbufWindowPipe, r.animeVisSet.DrawsFor(render3d.StaticPipeCustom2))
 			}
-			drawGBuf(r.anime.gbufOpaquePipe, opaqueList)
-			drawGBuf(r.anime.gbufDoublePipe, doubleList)
-			drawGBuf(r.anime.gbufMaskPipe, maskList)
-			drawGBuf(r.anime.gbufMaskPipe, lanternList)
-			drawGBuf(r.anime.gbufOpaquePipe, lampList)
-			drawGBuf(r.anime.gbufWindowPipe, windowList)
+			r.dyn.drawGBuf(gp, r.camBuf.BindGroup(), r.lights, r.palette, r.whiteBG)
 			gp.End()
 		}
 
-		nearZ := cam.Projection.Near
-		if nearZ <= 0.01 {
-			nearZ = 1.2
-		}
-		farZ := cam.Projection.Far
-		if farZ <= nearZ {
-			farZ = camFarPlane
-		}
-		time12 := float32(math.Floor(float64(rainTime)*12.0) / 12.0)
-		nightT := clamp01(atmo.NightGlow / 1.25)
-		r.anime.updateUniform(r.dev, rw, rh, nearZ, farZ, rainTime, time12, nightT, rainAmount, atmo, exposure)
-
-		runFS := func(label string, rt *gpu.RenderTarget, pipe *gpu.Pipeline, bg *gpu.BindGroup) bool {
-			p := frame.BeginRenderPass(gpu.RenderPassDesc{
-				Label: label,
-				ColorAttachments: []gpu.ColorAttachment{{
-					Texture: rt.Color,
-					LoadOp:  gpu.LoadClear,
-					StoreOp: gpu.StoreStore,
-				}},
-			})
-			if p == nil {
-				return false
-			}
-			p.SetPipeline(pipe)
-			p.SetBindGroup(0, bg)
-			p.Draw(3, 0)
-			p.End()
-			return true
-		}
-
-		if runFS("street.anime_ink", r.anime.inkRT, r.anime.inkPipe, r.anime.inkBG) &&
-			runFS("street.anime_glow_h", r.anime.glowTempRT, r.anime.glowHPipe, r.anime.glowHBG) &&
-			runFS("street.anime_glow_v", r.anime.glowRT, r.anime.glowVPipe, r.anime.glowVBG) &&
-			runFS("street.anime_stand", r.anime.finalRT, r.anime.standPipe, r.anime.standBG) {
-			postSrc = r.anime.finalRT.Color
-		}
+		animeCfg := render3d.AnimePostConfigFromCamera(&cam)
+		animeCfg.NightFactor = clamp01(atmo.NightGlow / 1.25)
+		animeCfg.HazeInkColor = render3d.LinearToSRGB(atmo.FogColor)
+		_ = r.post.SetAnime(true, animeCfg)
+		r.post.SetAnimeGBuffer(r.anime.gbuf.ColorTexture(), r.anime.gbuf.DepthTexture())
+	} else {
+		_ = r.post.SetAnime(false, render3d.AnimePostConfig{})
+		r.post.SetAnimeGBuffer(nil, nil)
 	}
 	t2 := time.Now()
 
-	// Run Bloom on the HDR color texture and upscale cleanly to the full Retina swapchain.
+	// Run PostStack3D (Bloom in PBR mode, or Colored-Pencil / Cel-Ink + 1980s Rostrum Film Halation in AnimeMode) and upscale cleanly to the full Retina swapchain.
 	if err := r.post.Apply(r.dev, frame, postSrc, nil, nil); err != nil {
 		fmt.Printf("post Apply err: %v\n", err)
 	}
