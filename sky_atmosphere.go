@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/game/pkg/math3d"
+	"github.com/nsgo-dev/game/pkg/render3d"
 	"github.com/nsgo-dev/game/pkg/scene3d"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/gpu"
@@ -552,7 +553,7 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 		pos = vec2<f32>(-1.0, 3.0);
 	}
 	var out: SkyOut;
-	out.clip = vec4<f32>(pos, 1.0, 1.0);
+	out.clip = vec4<f32>(pos, 0.0, 1.0);
 	out.ndc = pos;
 	return out;
 }
@@ -1248,6 +1249,7 @@ type SkyDomeOptions struct {
 	ColorFormat gpu.TextureFormat
 	DepthFormat gpu.TextureFormat
 	SampleCount int
+	ReversedZ   bool
 	Retained    bool
 }
 
@@ -1375,7 +1377,11 @@ func NewSkyDome(cx *core.Scope, dev *gpu.Device, opts SkyDomeOptions) (*SkyDome,
 	if err != nil {
 		return nil, fmt.Errorf("render3d: sky dome bind group: %w", err)
 	}
-	mod, err := gpu.CompileWGSL(proceduralSkyDomeWGSL)
+	skyWGSL := proceduralSkyDomeWGSL
+	if !opts.ReversedZ {
+		skyWGSL = strings.Replace(skyWGSL, "out.clip = vec4<f32>(pos, 0.0, 1.0);", "out.clip = vec4<f32>(pos, 1.0, 1.0);", 1)
+	}
+	mod, err := gpu.CompileWGSL(skyWGSL)
 	if err != nil {
 		return nil, fmt.Errorf("render3d: compile sky dome wgsl: %w", err)
 	}
@@ -1397,11 +1403,7 @@ func NewSkyDome(cx *core.Scope, dev *gpu.Device, opts SkyDomeOptions) (*SkyDome,
 			Topology: gpu.TopologyTriangleList,
 			CullMode: gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       depthFmt,
-			DepthWrite:   false,
-			DepthCompare: gpu.CompareLessEqual,
-		},
+		DepthStencil: render3d.DepthStencilEqualState(depthFmt, false, opts.ReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    colorFmt,
 			WriteMask: gpu.ColorWriteAll,

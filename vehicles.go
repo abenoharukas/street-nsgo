@@ -279,6 +279,7 @@ func (d *dynVehicleRenderer) init(
 	samples int,
 	shaderWGSL string,
 	gbufWGSL string,
+	reversedZ bool,
 ) error {
 	d.dev = dev
 	var err error
@@ -317,11 +318,7 @@ func (d *dynVehicleRenderer) init(
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullBack,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       depthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(depthFmt, true, reversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    colorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -346,11 +343,7 @@ func (d *dynVehicleRenderer) init(
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullBack,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth32Float,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(gpu.FormatDepth32Float, true, reversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    gpu.FormatRGBA8Unorm,
 			WriteMask: gpu.ColorWriteAll,

@@ -248,13 +248,16 @@ type animeStylePipeline struct {
 	gbufDoublePipe *gpu.Pipeline
 	gbufMaskPipe   *gpu.Pipeline
 	gbufWindowPipe *gpu.Pipeline
+	reversedZ      bool
 }
 
 func (a *animeStylePipeline) init(
 	cx *core.Scope,
 	dev *gpu.Device,
 	sceneLayouts []*gpu.BindGroupLayout,
+	reversedZ bool,
 ) error {
+	a.reversedZ = reversedZ
 	gbufOpaqueMod, err := gpu.CompileWGSL(animeGBufOpaqueWGSL)
 	if err != nil {
 		return fmt.Errorf("compile anime gbuf wgsl: %w", err)
@@ -282,11 +285,7 @@ func (a *animeStylePipeline) init(
 				FrontFace: gpu.FrontCCW,
 				CullMode:  cull,
 			},
-			DepthStencil: &gpu.DepthStencilState{
-				Format:       gpu.FormatDepth32Float,
-				DepthWrite:   true,
-				DepthCompare: gpu.CompareLess,
-			},
+			DepthStencil: render3d.DepthStencilState(gpu.FormatDepth32Float, true, reversedZ),
 			Targets: []gpu.ColorTargetState{{
 				Format:    gpu.FormatRGBA8Unorm,
 				WriteMask: gpu.ColorWriteAll,
@@ -319,6 +318,7 @@ func (a *animeStylePipeline) ensureTarget(cx *core.Scope, dev *gpu.Device, w, h 
 			Width:       w,
 			Height:      h,
 			DepthFormat: gpu.FormatDepth32Float,
+			ReversedZ:   a.reversedZ,
 		})
 		if err != nil {
 			return false

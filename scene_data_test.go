@@ -168,7 +168,6 @@ func TestRenderHighriseVerification(t *testing.T) {
 	if err := appendGLB(sc, defaultHighriseGLBPath, houseWorld); err != nil {
 		t.Fatalf("appendGLB highrise: %v", err)
 	}
-	deZFightHighriseScene(sc)
 	sc.HighriseInstEnd = len(sc.Instances)
 	sc.HighriseWorld = houseWorld
 
@@ -216,7 +215,7 @@ func TestRenderHighriseVerification(t *testing.T) {
 	for _, sh := range shots {
 		cam := scene3d.Camera{
 			Pos:        sh.pos,
-			Projection: scene3d.PerspectiveProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+			Projection: scene3d.PerspectiveReversedProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
 		}
 		cam.LookAt(sh.tgt, math3d.Vec3{X: 0, Y: 1, Z: 0})
 
@@ -890,7 +889,7 @@ func TestRenderSceneScreenshots(t *testing.T) {
 		exp := float32(SampleAtmosphere(sh.hour).Exposure)
 		cam := scene3d.Camera{
 			Pos:        sh.pos,
-			Projection: scene3d.PerspectiveProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+			Projection: scene3d.PerspectiveReversedProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
 		}
 		cam.LookAt(sh.tgt, math3d.Vec3{X: 0, Y: 1, Z: 0})
 
@@ -1055,7 +1054,7 @@ func TestRenderAnimeModeShowcase(t *testing.T) {
 		exp := float32(SampleAtmosphere(sh.hour).Exposure)
 		cam := scene3d.Camera{
 			Pos:        sh.pos,
-			Projection: scene3d.PerspectiveProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+			Projection: scene3d.PerspectiveReversedProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
 		}
 		cam.LookAt(sh.tgt, math3d.Vec3{X: 0, Y: 1, Z: 0})
 
@@ -1163,7 +1162,7 @@ func TestRenderVillageAndRailwaySync(t *testing.T) {
 		exp := float32(SampleAtmosphere(sh.hour).Exposure)
 		cam := scene3d.Camera{
 			Pos:        sh.pos,
-			Projection: scene3d.PerspectiveProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+			Projection: scene3d.PerspectiveReversedProjection(sh.fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
 		}
 		cam.LookAt(sh.tgt, math3d.Vec3{X: 0, Y: 1, Z: 0})
 

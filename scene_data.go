@@ -240,7 +240,6 @@ func loadStreetProcedural(scriptPath, towerGLBPath, jsonPath string) (*streetSce
 				highriseErr = fmt.Errorf("highrise glb: %w", err)
 				return
 			}
-			deZFightHighriseScene(sc)
 			highriseSc = sc
 		}()
 	}
@@ -432,114 +431,6 @@ func appendSubScene(out, src *streetScene) {
 	}
 }
 
-// deZFightHighriseScene applies tiny (4-8mm) deterministic geometric offsets to
-// known coplanar junctions in highrise_house.glb (podium mullions on floor slabs,
-// crossing diagonal diamond-grid beams, and arch spandrel seams) to eliminate
-// distance Z-fighting without altering visual proportions.
-func deZFightHighriseScene(sc *streetScene) {
-	if sc == nil {
-		return
-	}
-	meshWorld := make([]math3d.Mat4, len(sc.Meshes))
-	hasMeshWorld := make([]bool, len(sc.Meshes))
-	for _, inst := range sc.Instances {
-		if inst.MeshID >= 0 && inst.MeshID < len(sc.Meshes) && !hasMeshWorld[inst.MeshID] {
-			meshWorld[inst.MeshID] = inst.World
-			hasMeshWorld[inst.MeshID] = true
-		}
-	}
-	for mi := range sc.Meshes {
-		sm := &sc.Meshes[mi]
-		world := math3d.Mat4Identity()
-		if hasMeshWorld[mi] {
-			world = meshWorld[mi]
-		}
-		invWorld, hasInv := world.Inverse()
-		for pi := range sm.Primitives {
-			p := &sm.Primitives[pi]
-			if p.MaterialID < 0 || p.MaterialID >= len(sc.Materials) {
-				continue
-			}
-			matName := sc.Materials[p.MaterialID].Name
-			pos := p.Mesh.Positions
-			if len(pos) < 3 {
-				continue
-			}
-			switch matName {
-			case "PodiumDiamondWhite":
-				// Separate crossing '/' and '\' diagonal beams by 12mm in true world meters
-				// (transforming through inst.World so KHR_mesh_quantization node scales remain exact)
-				// and disable double-sided rendering on this closed 3D beam mesh.
-				sc.Materials[p.MaterialID].DoubleSide = false
-				idx := p.Mesh.Indices
-				if len(idx) > 0 {
-					triCount := len(idx) / 3
-					newPos := make([]math3d.Vec3, triCount*3)
-					var newNrm []math3d.Vec3
-					if len(p.Mesh.Normals) > 0 {
-						newNrm = make([]math3d.Vec3, triCount*3)
-					}
-					var newUV []math3d.Vec2
-					if len(p.Mesh.UVs) > 0 {
-						newUV = make([]math3d.Vec2, triCount*3)
-					}
-					for t := range triCount {
-						for k := range 3 {
-							vi := int(idx[t*3+k])
-							if vi < len(pos) {
-								newPos[t*3+k] = pos[vi]
-							}
-							if newNrm != nil && vi < len(p.Mesh.Normals) {
-								newNrm[t*3+k] = p.Mesh.Normals[vi]
-							}
-							if newUV != nil && vi < len(p.Mesh.UVs) {
-								newUV[t*3+k] = p.Mesh.UVs[vi]
-							}
-						}
-					}
-					p.Mesh.Positions = newPos
-					p.Mesh.Normals = newNrm
-					p.Mesh.UVs = newUV
-					p.Mesh.Indices = nil
-					pos = newPos
-				}
-				if !hasInv {
-					continue
-				}
-				for t := 0; t+2 < len(pos); t += 3 {
-					w0 := world.TransformPoint(pos[t])
-					w1 := world.TransformPoint(pos[t+1])
-					w2 := world.TransformPoint(pos[t+2])
-					e1 := w1.Sub(w0)
-					e2 := w2.Sub(w0)
-					e3 := w2.Sub(w1)
-					fn := e1.Cross(e2)
-					if fn.LenSq() < 1e-10 {
-						continue
-					}
-					fn = fn.Norm()
-					edge := e1
-					if e2.LenSq() > edge.LenSq() {
-						edge = e2
-					}
-					if e3.LenSq() > edge.LenSq() {
-						edge = e3
-					}
-					lean := edge.Y * (edge.X*1.37 + edge.Z*0.73)
-					bias := float32(0.006)
-					if lean < 0 {
-						bias = -0.006
-					}
-					off := fn.Scale(bias)
-					pos[t] = invWorld.TransformPoint(w0.Add(off))
-					pos[t+1] = invWorld.TransformPoint(w1.Add(off))
-					pos[t+2] = invWorld.TransformPoint(w2.Add(off))
-				}
-			}
-		}
-	}
-}
-
 func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
 	out.TowerMatStart = len(out.Materials)
 	out.TowerMeshStart = len(out.Meshes)
@@ -567,7 +458,6 @@ func appendTowerAndFinalize(out *streetScene, towerGLBPath string) error {
 		if err := appendGLB(sc, defaultHighriseGLBPath, houseWorld); err != nil {
 			return fmt.Errorf("highrise glb: %w", err)
 		}
-		deZFightHighriseScene(sc)
 		appendSubScene(out, sc)
 	}
 	out.HighriseInstEnd = len(out.Instances)
@@ -984,13 +874,18 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 		if alphaMode == "" {
 			alphaMode = string(gltf.AlphaOpaque)
 		}
+		var depthLayer float32
+		if dl, err := m.DepthLayer(); err == nil {
+			depthLayer = render3d.ClampDepthLayer(dl)
+		}
 		mat := streetMaterial{
 			Name: m.Name,
 			PBR: render3d.PBRMaterial{
-				BaseColor: math3d.Vec3{X: m.BaseColorFactor.X, Y: m.BaseColorFactor.Y, Z: m.BaseColorFactor.Z},
-				Alpha:     m.BaseColorFactor.W,
-				Metallic:  m.MetallicFactor,
-				Roughness: m.RoughnessFactor,
+				BaseColor:  math3d.Vec3{X: m.BaseColorFactor.X, Y: m.BaseColorFactor.Y, Z: m.BaseColorFactor.Z},
+				Alpha:      m.BaseColorFactor.W,
+				Metallic:   m.MetallicFactor,
+				Roughness:  m.RoughnessFactor,
+				DepthLayer: depthLayer,
 			},
 			BaseTexIdx:     resolveTexImg(m.BaseColorTexture),
 			EmissiveTexIdx: resolveTexImg(m.EmissiveTexture),
@@ -1081,7 +976,6 @@ func appendGLB(out *streetScene, glbPath string, rootTransform math3d.Mat4) erro
 				matID = matBase + gp.Material
 				matLower = strings.ToLower(doc.Materials[gp.Material].Name)
 			}
-			// Drop sub-centimeter offline-Cycles CAD micro-triangles on high-poly vehicles & blossoms.
 			if meshBase == 0 {
 				minCrossSq := float32(0)
 				if strings.Contains(matLower, "kei_car") || strings.Contains(matLower, "car_") {

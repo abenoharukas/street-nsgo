@@ -38,7 +38,7 @@ const (
 	flyCoastAccel        = 5.0
 	pitchLimitRad        = math.Pi/2 - 0.08
 	spaceDoubleTapWindow = 450 * time.Millisecond
-	camNearPlane         = 1.2
+	camNearPlane         = 0.25
 	camFarPlane          = 16000.0
 )
 
@@ -288,7 +288,7 @@ func (c *flyCamera) camera(aspect float32) scene3d.Camera {
 	}
 	cam := scene3d.Camera{
 		Pos:        pos,
-		Projection: scene3d.PerspectiveProjection(fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
+		Projection: scene3d.PerspectiveReversedProjection(fov*math.Pi/180.0, aspect, camNearPlane, camFarPlane),
 	}
 	cam.LookAt(pos.Add(forward), math3d.Vec3{X: 0, Y: 1, Z: 0})
 	return cam

@@ -399,22 +399,6 @@ fn fs_window(in: VertexOut) -> @location(0) vec4<f32> {
 	}
 	let eff_shadow = mix(shadow_vis, 1.0, night_t * 0.85);
 
-	let direct_lit = shade_pbr_shadowed(
-		in.world_pos,
-		geom_n,
-		view_dir,
-		base_color,
-		mat_metal,
-		mat_rough,
-		eff_shadow,
-	);
-	let ibl_lit = eval_hemisphere_ibl(
-		geom_n,
-		view_dir,
-		base_color,
-		mat_metal,
-		mat_rough,
-	);
 	let street_lit = eval_street_lights(
 		in.world_pos,
 		geom_n,
@@ -450,6 +434,23 @@ fn fs_window(in: VertexOut) -> @location(0) vec4<f32> {
 		let a_hdr = min(max(a_exp - vec3<f32>(0.95), vec3<f32>(0.0)) * 0.32, vec3<f32>(0.65));
 		return vec4<f32>(a_srgb + a_hdr, 1.0);
 	}
+
+	let direct_lit = shade_pbr_shadowed(
+		in.world_pos,
+		geom_n,
+		view_dir,
+		base_color,
+		mat_metal,
+		mat_rough,
+		eff_shadow,
+	);
+	let ibl_lit = eval_hemisphere_ibl(
+		geom_n,
+		view_dir,
+		base_color,
+		mat_metal,
+		mat_rough,
+	);
 
 	var lit = direct_lit + ibl_lit + street_lit + window_em;
 	lit = apply_aerial_fog(lit, dist, view_dir);

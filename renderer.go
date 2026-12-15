@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	baseColorGroup = render3d.PBRDrawGroup + 1
+	baseColorGroup  = render3d.PBRDrawGroup + 1
+	streetReversedZ = true
 )
 
-var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d.DepthLayerWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
+var streetShaderCommonWGSL = render3d.CameraWGSL + render3d.LightWGSL + render3d.DepthLayerWGSL + render3d.DepthHelpersWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
 @group(3) @binding(0) var base_tex: texture_2d<f32>;
 @group(3) @binding(1) var base_samp: sampler;
 @group(3) @binding(3) var emissive_tex: texture_2d<f32>;
@@ -516,7 +517,7 @@ fn vs_ssr_occ_depth(in: OccDepthVertexIn) -> @builtin(position) vec4<f32> {
 
 // streetWetSSRShaderWGSL renders real 3D Screen-Space Reflections over wet roads/sidewalks/plazas,
 // combining GLB herringbone granite paver normalMaps + playground-street.ts DRENCHED_WET_LAYER puddles & ripples.
-var streetWetSSRShaderWGSL = render3d.CameraWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
+var streetWetSSRShaderWGSL = render3d.CameraWGSL + render3d.DepthHelpersWGSL + render3d.StaticPaletteWGSLAt(render3d.PBRDrawGroup, 0) + `
 @group(1) @binding(0) var ssr_scene_tex: texture_2d<f32>;
 @group(1) @binding(1) var ssr_depth_tex: texture_depth_2d;
 @group(1) @binding(2) var ssr_linear_samp: sampler;
@@ -559,11 +560,6 @@ fn wet_srgb_encode(x: vec3<f32>) -> vec3<f32> {
 	let lo = c * 12.92;
 	let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
 	return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
-
-fn ssr_linear_z(d: f32) -> f32 {
-	// PerspectiveProjection(near=0.5, far=6000.0) in [0, 1] NDC depth.
-	return 3000.0 / max(6000.0 - d * 5999.5, 0.001);
 }
 
 // 6-tap smooth anisotropic GGX kernel at half-res (combined with bilinear upsampling = 24x effective filter).
@@ -746,8 +742,8 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 		had_in_uv = true;
 
 		let sd = textureSampleLevel(ssr_depth_tex, ssr_point_samp, suv, 0);
-		if (t >= 1.45 && (t >= 3.2 || refl.y * t >= 0.42) && sd < 0.9999 && ndc.z >= sd) {
-			let scene_z = ssr_linear_z(sd);
+		if (t >= 1.45 && (t >= 3.2 || refl.y * t >= 0.42) && depth_occludes(ndc.z, sd, camera.proj)) {
+			let scene_z = linear_view_depth(sd, camera.proj);
 			let diff = clip.w - scene_z;
 			let tol = clamp(step_len * 2.15, 0.45, 5.8);
 			if (diff >= 0.04 && diff <= tol) {
@@ -770,7 +766,7 @@ fn fs_wet_ssr_coat(in: WetVertexOut) -> @location(0) vec4<f32> {
 						continue;
 					}
 					let msd = textureSampleLevel(ssr_depth_tex, ssr_point_samp, muv, 0);
-					if (msd < 0.9999 && mndc.z >= msd) {
+					if (depth_occludes(mndc.z, msd, camera.proj)) {
 						hi = mid;
 						best_uv = muv;
 						best_t = mid;
@@ -1136,6 +1132,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("csm: %w", err)
 	}
 	r.occ = render3d.NewOcclusionBuffer(256, 144)
+	r.occ.ReversedZ = streetReversedZ
 
 	// Reusable procedural 3D sky dome & shared atmosphere uniform buffer.
 	r.skyDome, err = NewSkyDome(cx, dev, SkyDomeOptions{
@@ -1143,6 +1140,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 		ColorFormat: r.msaa.ColorFormat(),
 		DepthFormat: r.msaa.DepthFormat(),
 		SampleCount: r.msaa.SampleCount(),
+		ReversedZ:   streetReversedZ,
 		Retained:    true,
 	})
 	if err != nil {
@@ -1324,7 +1322,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	sceneDepthFmt := r.msaa.DepthFormat()
 	sceneSamples := r.msaa.SampleCount()
 	staticVLayout := []gpu.VertexBufferLayout{render3d.StaticBatchVertexLayout()}
-	if err := r.anime.init(cx, dev, layouts); err != nil {
+	if err := r.anime.init(cx, dev, layouts, streetReversedZ); err != nil {
 		return fmt.Errorf("init anime pipeline: %w", err)
 	}
 
@@ -1340,11 +1338,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullBack,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, true, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1353,7 +1347,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return fmt.Errorf("create pipeline: %w", err)
 	}
-	if err := r.dyn.init(cx, dev, layouts, sceneColorFmt, sceneDepthFmt, sceneSamples, streetDynShaderWGSL, animeDynGBufWGSL); err != nil {
+	if err := r.dyn.init(cx, dev, layouts, sceneColorFmt, sceneDepthFmt, sceneSamples, streetDynShaderWGSL, animeDynGBufWGSL, streetReversedZ); err != nil {
 		return fmt.Errorf("init dyn vehicles: %w", err)
 	}
 	r.pipeDouble, err = dev.CreatePipeline(cx, gpu.PipelineDesc{
@@ -1368,11 +1362,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, true, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1393,11 +1383,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, true, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1418,11 +1404,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, true, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1443,11 +1425,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, true, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1468,11 +1446,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, true, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1493,11 +1467,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   false,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(sceneDepthFmt, false, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			Blend:     gpu.BlendAlpha(),
@@ -1519,11 +1489,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       sceneDepthFmt,
-			DepthWrite:   false,
-			DepthCompare: gpu.CompareLessEqual,
-		},
+		DepthStencil: render3d.DepthStencilEqualState(sceneDepthFmt, false, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			Blend:     gpu.BlendAdditive(),
@@ -1548,11 +1514,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth32Float,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(gpu.FormatDepth32Float, true, streetReversedZ),
 	})
 	if err != nil {
 		return fmt.Errorf("create ssr depth pipeline: %w", err)
@@ -1571,11 +1533,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth32Float,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(gpu.FormatDepth32Float, true, streetReversedZ),
 	})
 	if err != nil {
 		return fmt.Errorf("create ssr occ depth pipeline: %w", err)
@@ -1590,11 +1548,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullBack,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth32Float,
-			DepthWrite:   true,
-			DepthCompare: gpu.CompareLess,
-		},
+		DepthStencil: render3d.DepthStencilState(gpu.FormatDepth32Float, true, streetReversedZ),
 	})
 	if err != nil {
 		return fmt.Errorf("create ssr occ depth back pipeline: %w", err)
@@ -1616,11 +1570,7 @@ func (r *Renderer) SetupCore(cx *core.Scope, dev *gpu.Device) error {
 			FrontFace: gpu.FrontCCW,
 			CullMode:  gpu.CullNone,
 		},
-		DepthStencil: &gpu.DepthStencilState{
-			Format:       gpu.FormatDepth32Float,
-			DepthWrite:   false,
-			DepthCompare: gpu.CompareLessEqual,
-		},
+		DepthStencil: render3d.DepthStencilEqualState(gpu.FormatDepth32Float, false, streetReversedZ),
 		Targets: []gpu.ColorTargetState{{
 			Format:    sceneColorFmt,
 			WriteMask: gpu.ColorWriteAll,
@@ -1947,7 +1897,6 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 	for mid, sm := range r.scene.Materials {
 		slot := min(mid+1, render3d.MaxStaticPaletteSlots-1)
 		customTag := float32(0)
-		depthLayer := float32(0)
 		isTowerMat := mid >= r.scene.TowerMatStart
 		isWetMat := false
 		if !isTowerMat && sm.AlphaMode != "BLEND" && isWetGroundMaterial(strings.ToLower(sm.Name)) {
@@ -1960,38 +1909,12 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 			animeKind := classifyAnimeMaterialKind(sm.Name, isTowerMat, isWetMat)
 			customTag = render3d.PackAnimeCustomTag(animeKind, customTag)
 		}
-		if !isTowerMat {
-			nl := strings.ToLower(sm.Name)
-			switch {
-			case nl == "road_tomare":
-				depthLayer = 2.0
-			case nl == "distant_road_asphalt" ||
-				strings.HasPrefix(nl, "distant_win_") ||
-				nl == "road_paint" || nl == "tactile_yellow" ||
-				nl == "ditch_slab" || nl == "drain_grate" || nl == "manhole_cover":
-				depthLayer = 1.0
-			case nl == "distant_urban_ground" || nl == "lot_pad" || nl == "asphalt_apron":
-				depthLayer = 0.5
-			case nl == "plaza_lawn" || nl == "plaza" || nl == "plaza_border" || nl == "park_grass":
-				depthLayer = 0.25
-			}
-		} else if r.scene.HighriseInstEnd > r.scene.HighriseInstStart && mid >= r.scene.HighriseMatStart {
-			// Deterministic depth-layer priority for coplanar Highrise architectural shells via engine StaticPaletteSlot.DepthLayer:
-			// LouvreMetal & recessed Emissive_* lamp fixtures (+2) > Spandrel cladding & planter foliage (+1) > Concrete structure (0).
-			_, isEmissiveFixture := classifyEmissiveMaterial(sm.Name)
-			switch {
-			case sm.Name == "LouvreMetal" || isEmissiveFixture:
-				depthLayer = 2.0
-			case sm.Name == "Spandrel" || strings.HasPrefix(sm.Name, "Foliage"):
-				depthLayer = 1.0
-			}
-		}
 		r.paletteSlots[slot] = render3d.StaticPaletteSlot{
 			Material:    sm.PBR,
 			AlphaCutoff: sm.AlphaCutoff,
 			NormalScale: sm.NormalScale,
 			CustomTag:   customTag,
-			DepthLayer:  depthLayer,
+			DepthLayer:  sm.PBR.DepthLayer,
 		}
 		if isStackGroupedLight(sm.Name) {
 			em, _ := stackCircuitColor(sm.Name, sm.PBR.Emissive)
@@ -2144,12 +2067,15 @@ func (r *Renderer) buildMaterialPaletteAndBatches() {
 		r.megaBatch = nil
 	}
 	mega, err := render3d.BuildStaticMegaBatch(r.cx, r.dev, sources, render3d.StaticMegaBatchOptions{
-		Label:       "street.mega",
-		PageBytes:   render3d.DefaultStaticMegaPageBytes,
-		CellX:       36.0,
-		CellZ:       64.0,
-		CellOffsetX: 18.0,
-		Retained:    true,
+		Label:           "street.mega",
+		PageBytes:       render3d.DefaultStaticMegaPageBytes,
+		CellX:           36.0,
+		CellZ:           64.0,
+		CellOffsetX:     18.0,
+		ResolveCoplanar: true,
+		PaletteSlots:    r.paletteSlots,
+		Palette:         r.palette,
+		Retained:        true,
 	})
 	if err != nil {
 		fmt.Printf("BuildStaticMegaBatch err: %v\n", err)
@@ -3067,7 +2993,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 			}
 			gbufNear := max(cam.Projection.Near, 0.1)
 			gbufCam := cam
-			gbufCam.Projection = scene3d.PerspectiveProjection(fovy, aspect, gbufNear, 365.0)
+			gbufCam.Projection = scene3d.PerspectiveProjection(fovy, aspect, gbufNear, 365.0).WithReversedZ(cam.Projection.ReversedZ)
 			r.megaBatch.FilterVisible(render3d.StaticCullParams{
 				ViewProj:        gbufCam.ViewProj(),
 				Eye:             cam.Pos,
@@ -3104,7 +3030,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 						Texture:      r.ssrDepthRT.Depth,
 						DepthLoadOp:  gpu.LoadClear,
 						DepthStoreOp: gpu.StoreStore,
-						ClearDepth:   1.0,
+						ClearDepth:   render3d.ClearDepth(streetReversedZ),
 					},
 				})
 				if dp != nil {
@@ -3123,7 +3049,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 						Texture:      r.ssrOccDepthRT.Depth,
 						DepthLoadOp:  gpu.LoadClear,
 						DepthStoreOp: gpu.StoreStore,
-						ClearDepth:   1.0,
+						ClearDepth:   render3d.ClearDepth(streetReversedZ),
 					},
 				})
 				if op != nil && r.ssrOccDepthPipe != nil && r.ssrOccDepthPipe.Valid() && r.ssrOccDepthBackPipe != nil && r.ssrOccDepthBackPipe.Valid() {
@@ -3152,7 +3078,7 @@ func (r *Renderer) Draw(frame *gpu.Frame, cam scene3d.Camera, hour float64, expo
 	}
 
 	// Pass 1: Hardware 4x MSAA scene pass with pure StoreDiscard in Apple Silicon tile SRAM (0 MB DRAM flush!).
-	msaaDesc, err := r.msaa.RenderPassDesc(r.skyColor, 1.0)
+	msaaDesc, err := r.msaa.RenderPassDesc(r.skyColor, render3d.ClearDepth(streetReversedZ))
 	if err != nil {
 		return
 	}
