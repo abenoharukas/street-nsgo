@@ -12,7 +12,7 @@ import (
 	"github.com/nsgo-dev/game/pkg/math3d"
 )
 
-const defaultTownSimJSPath = "shared/sim/town-sim.js"
+const defaultTownSimJSPath = "blender-works/streets/web/town-sim.js"
 
 type simCarMeta struct {
 	ModelKey  string
