@@ -15,7 +15,7 @@ import (
 	"github.com/nsgo-dev/nsgo/gpu"
 )
 
-const defaultVehiclesDir = "blender-works/streets/web/vehicles"
+const defaultVehiclesDir = "blender-works/model_viewer/assets/vehicles"
 
 // appendWebVehicles loads the Web version's 5500-series metro consists and the
 // 4 procedural CAD road vehicle GLBs (Honda N-BOX, Nissan R32 GT-R, Mazda RX-7 FC3S,
