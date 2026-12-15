@@ -28,12 +28,12 @@ import (
 
 const (
 	defaultGLBPath          = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
-	defaultStreamScriptPath = "/Users/raku/repos/blender-works/streets/native/export_street_stream.mjs"
-	defaultTowerGLBPath     = "/Users/raku/repos/blender-works/model_viewer/assets/the_stack.optimized.glb"
+	defaultStreamScriptPath = "../street-web/tools/export_street_stream.mjs"
+	defaultTowerGLBPath     = "shared/assets/the_stack.optimized.glb"
 	fallbackTowerGLBPath    = "/Users/raku/repos/blender-works/works/the_stack/out/the_stack.glb"
-	defaultHighriseGLBPath  = "/Users/raku/repos/blender-works/model_viewer/assets/highrise_house.optimized.glb"
+	defaultHighriseGLBPath  = "shared/assets/highrise_house.optimized.glb"
 	fallbackHighriseGLBPath = "/Users/raku/repos/blender-works/works/highrise_house/out/highrise_house.glb"
-	defaultSceneJSONPath    = "/Users/raku/repos/blender-works/streets/native/playground-scene.json"
+	defaultSceneJSONPath    = "shared/config/playground-scene.json"
 )
 
 func resolveModelGLBPath(primary, fallback string) string {
@@ -372,6 +372,7 @@ func isStreamCacheFresh(cachePath, scriptPath, jsonPath string) bool {
 	checkFile(scriptPath)
 	checkFile(jsonPath)
 	checkFile(filepath.Join(filepath.Dir(scriptPath), "offline_emissive.json"))
+	checkFile("shared/config/offline_emissive.json")
 	webDir := filepath.Clean(filepath.Join(filepath.Dir(scriptPath), "..", "web"))
 	_ = filepath.WalkDir(webDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
