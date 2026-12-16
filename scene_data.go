@@ -28,12 +28,12 @@ import (
 
 const (
 	defaultGLBPath          = "/Users/raku/repos/blender-works/streets/native/out/playground_street_rt.glb"
-	defaultStreamScriptPath = "../street-web/tools/export_street_stream.mjs"
+	defaultStreamScriptPath = "../street-web/share/export_street_stream.mjs"
 	defaultTowerGLBPath     = "blender-works/model_viewer/assets/the_stack.optimized.glb"
 	fallbackTowerGLBPath    = "/Users/raku/repos/blender-works/model_viewer/assets/the_stack.optimized.glb"
 	defaultHighriseGLBPath  = "blender-works/model_viewer/assets/highrise_house.optimized.glb"
 	fallbackHighriseGLBPath = "/Users/raku/repos/blender-works/model_viewer/assets/highrise_house.optimized.glb"
-	defaultSceneJSONPath    = "../street-web/config/playground-scene.json"
+	defaultSceneJSONPath    = "../street-web/share/config/playground-scene.json"
 )
 
 func resolveModelGLBPath(primary, fallback string) string {
@@ -371,15 +371,22 @@ func isStreamCacheFresh(cachePath, scriptPath, jsonPath string) bool {
 	}
 	checkFile(scriptPath)
 	checkFile(jsonPath)
-	checkFile(filepath.Join(filepath.Dir(scriptPath), "offline_emissive.json"))
-	checkFile("../street-web/config/offline_emissive.json")
-	webDir := filepath.Clean(filepath.Join(filepath.Dir(scriptPath), "..", "web"))
-	_ = filepath.WalkDir(webDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	checkFile(filepath.Join(filepath.Dir(scriptPath), "config", "offline_emissive.json"))
+	checkFile("../street-web/share/config/offline_emissive.json")
+	shareDir := filepath.Clean(filepath.Dir(scriptPath))
+	_ = filepath.WalkDir(shareDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "dist", "blender-works", "images", "assets", "vehicles":
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(p))
-		if ext == ".js" || ext == ".mjs" || ext == ".json" || ext == ".glb" {
+		if ext == ".js" || ext == ".mjs" || ext == ".json" {
 			if info, err := d.Info(); err == nil && info.ModTime().After(newest) {
 				newest = info.ModTime()
 			}
@@ -1152,22 +1159,57 @@ type walkableGrid struct {
 	wideTris []walkTri
 }
 
-func isWalkableSurfaceMaterial(nameLower string, _ bool) bool {
-	if nameLower == "" {
-		return true
+type walkSurfaceMode uint8
+
+const (
+	walkSkip walkSurfaceMode = iota
+	walkFull
+	walkFlatLandingOnly
+)
+
+func classifyWalkableSurface(mat streetMaterial, isTower bool) walkSurfaceMode {
+	if mat.AlphaMode == "BLEND" || mat.AlphaMode == "MASK" || mat.PBR.Alpha < 0.95 {
+		return walkSkip
 	}
+	if mat.PBR.Emissive.X+mat.PBR.Emissive.Y+mat.PBR.Emissive.Z > 0.15 {
+		return walkSkip
+	}
+	nameLower := strings.ToLower(mat.Name)
+	if nameLower == "" {
+		return walkFull
+	}
+	// Universally non-walkable props: vehicles, vegetation, signage, lights, glass,
+	// and interior furniture (tables, desks, partitions, counters, etc.).
 	for _, skip := range []string{
 		"distant_win_", "distant_street_lamp",
-		"tree", "leaf", "leaves", "foliage", "canopy", "bush", "hedge", "flower", "sakura", "trunk", "branch",
+		"tree", "leaf", "leaves", "foliage", "canopy", "bush", "hedge", "flower", "sakura", "trunk", "branch", "shrub",
 		"kei_car_", "kei_plate_", "car_", "rolling stock", "wheel", "tire", "pantograph",
 		"undercarriage", "headlamp", "taillamp", "clearlens", "platebacking", "plateface",
-		"emissive_", "lantern", "lamp", "wire", "cable", "powerline", "fascia", "poster", "noren",
+		"emissive_", "lantern", "lamp", "light", "wire", "cable", "powerline", "fascia", "poster", "noren",
+		"desk", "table", "chair", "stool", "bench", "sofa", "couch", "counter", "cabinet", "shelves", "shelf",
+		"furniture", "partition", "ceiling", "shadowbox", "glass", "curtain",
 	} {
 		if strings.Contains(nameLower, skip) {
-			return false
+			return walkSkip
 		}
 	}
-	return true
+	if isTower {
+		// Hero GLB non-walkable facade/wall/rail/structural/MEP materials (matches street-web/share/walk-surfaces.js).
+		for _, skip := range []string{
+			"wall", "window", "mullion", "louvre", "louver", "spandrel", "diamond",
+			"facade_steel", "facade_frame", "apartment_frame", "balustrade", "railing", "handrail",
+			"structure_white", "core_steel", "brace", "air_blue", "water_green", "electrical_yellow",
+			"circulation_red", "duct", "pipe", "vent", "mep", "rack", "dark_panel",
+		} {
+			if strings.Contains(nameLower, skip) {
+				return walkSkip
+			}
+		}
+		if strings.Contains(nameLower, "frame") {
+			return walkFlatLandingOnly
+		}
+	}
+	return walkFull
 }
 
 func buildWalkableGrid(sc *streetScene) *walkableGrid {
@@ -1185,7 +1227,8 @@ func buildWalkableGrid(sc *streetScene) *walkableGrid {
 		if inst.MeshID < 0 || inst.MeshID >= len(sc.Meshes) {
 			continue
 		}
-		isTower := instIdx >= sc.TowerInstStart
+		isTower := (instIdx >= sc.TowerInstStart && instIdx < sc.TowerInstEnd) ||
+			(instIdx >= sc.HighriseInstStart && instIdx < sc.HighriseInstEnd)
 		c0 := math3d.Vec3{X: inst.World[0], Y: inst.World[1], Z: inst.World[2]}
 		c1 := math3d.Vec3{X: inst.World[4], Y: inst.World[5], Z: inst.World[6]}
 		c2 := math3d.Vec3{X: inst.World[8], Y: inst.World[9], Z: inst.World[10]}
@@ -1197,11 +1240,8 @@ func buildWalkableGrid(sc *streetScene) *walkableGrid {
 				continue
 			}
 			mat := sc.Materials[p.MaterialID]
-			if mat.AlphaMode == "BLEND" || mat.AlphaMode == "MASK" || mat.PBR.Alpha < 0.95 {
-				continue
-			}
-			nl := strings.ToLower(mat.Name)
-			if !isWalkableSurfaceMaterial(nl, isTower) {
+			mode := classifyWalkableSurface(mat, isTower)
+			if mode == walkSkip {
 				continue
 			}
 			pos := p.Mesh.Positions
@@ -1229,22 +1269,48 @@ func buildWalkableGrid(sc *streetScene) *walkableGrid {
 				wp0 := inst.World.TransformPoint(pos[i0])
 				wp1 := inst.World.TransformPoint(pos[i1])
 				wp2 := inst.World.TransformPoint(pos[i2])
-				n := wp1.Sub(wp0).Cross(wp2.Sub(wp0))
+				ab := wp1.Sub(wp0)
+				ac := wp2.Sub(wp0)
+				n := ab.Cross(ac)
 				nLenSq := n.LenSq()
 				if nLenSq < 1e-8 {
 					continue
 				}
 				ny := n.Y
-				if mat.DoubleSide && ny < 0 {
+				if !isTower && mat.DoubleSide && ny < 0 {
 					ny = -ny
 				}
-				// Keep upward-facing walkable floors, hillside streets, ramps, and stair treads (slope <= ~54 deg).
-				if ny <= 0 || ny*ny < 0.34*nLenSq {
-					continue
-				}
-				// Skip sub-12cm bevel slivers (projected XZ area < 0.015 m^2).
-				if 0.5*ny < 0.015 {
-					continue
+				if isTower {
+					// Strictly upward-facing floors/slabs/escalator treads on hero towers
+					// (ignores ceiling undersides, box bottoms, and narrow rail caps).
+					if ny <= 0 {
+						continue
+					}
+					areaXZ := 0.5 * ny
+					if mode == walkFlatLandingOnly {
+						// Mixed frame meshes (e.g. Stack_Frame) only contribute wide horizontal escalator landings.
+						if ny*ny < 0.9801*nLenSq || areaXZ < 1.5 {
+							continue
+						}
+					} else {
+						if ny*ny < 0.4225*nLenSq || areaXZ < 0.25 {
+							continue
+						}
+						bc := wp2.Sub(wp1)
+						maxEdgeSq := max(ab.X*ab.X+ab.Z*ab.Z, max(ac.X*ac.X+ac.Z*ac.Z, bc.X*bc.X+bc.Z*bc.Z))
+						if ny*ny < (0.28*0.28)*maxEdgeSq {
+							continue
+						}
+					}
+				} else {
+					// Keep upward-facing walkable floors, hillside streets, ramps, and stair treads (slope <= ~54 deg).
+					if ny <= 0 || ny*ny < 0.34*nLenSq {
+						continue
+					}
+					// Skip sub-12cm bevel slivers (projected XZ area < 0.015 m^2).
+					if 0.5*ny < 0.015 {
+						continue
+					}
 				}
 				minX := min(wp0.X, min(wp1.X, wp2.X))
 				maxX := max(wp0.X, max(wp1.X, wp2.X))
@@ -1353,9 +1419,9 @@ func suzuranFallbackGroundY(x, z float64) float32 {
 }
 
 // sampleGroundHeight returns the highest walkable floor elevation (metres, excluding eye height)
-// at (x, z) that is at or below footY + stepUp. Vertical walls are excluded from WalkGrid so
-// the camera passes freely through walls, while floors act as one-way surfaces: pass stepUp=0
-// when ascending to pass up through overhead slabs, and stepUp=0.25..0.95 when descending/walking.
+// at (x, z) that is at or below footY + stepUp. Vertical walls and interior furniture are excluded
+// from WalkGrid so the camera passes freely through them, while floors act as one-way surfaces:
+// pass stepUp=0 when ascending to pass up through overhead slabs, and stepUp=0.25..0.60 when descending/walking.
 func sampleGroundHeight(sc *streetScene, x, z, footY, stepUp float32) float32 {
 	baseY := suzuranFallbackGroundY(float64(x), float64(z))
 	if sc == nil || sc.WalkGrid == nil {

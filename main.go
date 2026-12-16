@@ -27,6 +27,7 @@ func main() {
 
 const (
 	walkEyeHeight        = 1.7
+	walkStepUp           = float32(0.60) // max auto step-up for curbs, stairs, and escalator treads (avoids waist-high snaps)
 	walkMoveSpeed        = 12.0
 	flyMoveSpeed         = 24.0
 	flyAltStep           = 50.0 // meters AGL per +0.5x speed boost (50 m -> 1.5x, 100 m -> 2.0x, 300 m -> 4.0x)
@@ -89,7 +90,7 @@ func (c *flyCamera) setLookAt(pos, target math3d.Vec3, fovDeg float32, preserveF
 	}
 	c.vel = math3d.Vec3{}
 	c.lastSpaceTap = time.Time{}
-	groundY := sampleGroundHeight(sc, pos.X, pos.Z, pos.Y-walkEyeHeight, 0.95) + walkEyeHeight
+	groundY := sampleGroundHeight(sc, pos.X, pos.Z, pos.Y-walkEyeHeight, walkStepUp) + walkEyeHeight
 	if preserveFlight && pos.Y > groundY+0.6 {
 		c.pos = pos
 		c.flying = true
@@ -159,7 +160,7 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 	if sc != nil && !c.snappedToScene {
 		c.snappedToScene = true
 		if !c.flying {
-			c.pos.Y = sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, 0.95) + walkEyeHeight
+			c.pos.Y = sampleGroundHeight(sc, c.pos.X, c.pos.Z, c.pos.Y-walkEyeHeight, walkStepUp) + walkEyeHeight
 			c.grounded = true
 		}
 	}
@@ -228,7 +229,7 @@ func (c *flyCamera) step(dt, ahead, side float64, spaceHeld, shiftHeld, climbAli
 
 		// Ascending jump passes up through overhead floors; falling catches
 		// any slab crossed since prevFootY without snapping up; walking steps up stairs/curbs.
-		stepUp := float32(0.95)
+		stepUp := walkStepUp
 		if c.vel.Y > 0.05 {
 			stepUp = 0
 		} else if c.vel.Y < -2.5 {
@@ -267,7 +268,7 @@ func (c *flyCamera) wheelStep(delta float64, sc *streetScene) {
 	}
 	c.pos.X += float32(-sy * delta)
 	c.pos.Z += float32(-cy * delta)
-	groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, 0.95) + walkEyeHeight
+	groundY := sampleGroundHeight(sc, c.pos.X, c.pos.Z, prevFootY, walkStepUp) + walkEyeHeight
 	c.pos.Y = groundY
 	c.grounded = true
 }

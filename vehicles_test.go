@@ -64,7 +64,7 @@ func TestOneWayFloorAndPassableWalls(t *testing.T) {
 	sc.WalkGrid = buildWalkableGrid(sc)
 
 	// 1. Vertical wall must not block horizontal walking or create a 10m floor spike.
-	if got := sampleGroundHeight(sc, 2.0, 0.0, 0.0, 0.95); math.Abs(float64(got)) > 0.05 {
+	if got := sampleGroundHeight(sc, 2.0, 0.0, 0.0, walkStepUp); math.Abs(float64(got)) > 0.05 {
 		t.Fatalf("vertical wall polluted walkable height: got %.3f, want ~0", got)
 	}
 
@@ -91,6 +91,99 @@ func TestOneWayFloorAndPassableWalls(t *testing.T) {
 	footY := cam.pos.Y - walkEyeHeight
 	if math.Abs(float64(footY-6.0)) > 0.05 {
 		t.Fatalf("expected falling camera to land on y=6 floor, got footY=%.3f", footY)
+	}
+}
+
+func TestHeroTablesWalkThroughWithoutVerticalSnap(t *testing.T) {
+	sc := &streetScene{
+		Materials: []streetMaterial{
+			{Name: "Stack_Slabs", PBR: render3d.PBRMaterial{Alpha: 1}, AlphaMode: "OPAQUE", DoubleSide: true},
+			{Name: "Stack_Desk_Wood", PBR: render3d.PBRMaterial{Alpha: 1}, AlphaMode: "OPAQUE", DoubleSide: true},
+			{Name: "Stack_Desk_Partition", PBR: render3d.PBRMaterial{Alpha: 1}, AlphaMode: "OPAQUE", DoubleSide: true},
+			{Name: "Stack_Ceiling_Slab", PBR: render3d.PBRMaterial{Alpha: 1}, AlphaMode: "OPAQUE", DoubleSide: true},
+		},
+		Meshes: []streetMesh{
+			// Floor slab at y = 10.14
+			makeQuadMesh(
+				math3d.Vec3{X: -10, Y: 10.14, Z: 10},
+				math3d.Vec3{X: 10, Y: 10.14, Z: 10},
+				math3d.Vec3{X: 10, Y: 10.14, Z: -10},
+				math3d.Vec3{X: -10, Y: 10.14, Z: -10},
+				0,
+			),
+			// Mall display table top at y = 11.07 (+0.93m above floor)
+			makeQuadMesh(
+				math3d.Vec3{X: -3, Y: 11.07, Z: 1},
+				math3d.Vec3{X: 3, Y: 11.07, Z: 1},
+				math3d.Vec3{X: 3, Y: 11.07, Z: -1},
+				math3d.Vec3{X: -3, Y: 11.07, Z: -1},
+				1,
+			),
+			// Desk partition top at y = 11.53
+			makeQuadMesh(
+				math3d.Vec3{X: -2, Y: 11.53, Z: 0.5},
+				math3d.Vec3{X: 2, Y: 11.53, Z: 0.5},
+				math3d.Vec3{X: 2, Y: 11.53, Z: -0.5},
+				math3d.Vec3{X: -2, Y: 11.53, Z: -0.5},
+				2,
+			),
+			// Downward-facing ceiling slab underside at y = 10.50 (double-sided -Y)
+			makeQuadMesh(
+				math3d.Vec3{X: -10, Y: 10.50, Z: -10},
+				math3d.Vec3{X: 10, Y: 10.50, Z: -10},
+				math3d.Vec3{X: 10, Y: 10.50, Z: 10},
+				math3d.Vec3{X: -10, Y: 10.50, Z: 10},
+				3,
+			),
+		},
+		Instances: []streetInstance{
+			{MeshID: 0, World: math3d.Mat4Identity()},
+			{MeshID: 1, World: math3d.Mat4Identity()},
+			{MeshID: 2, World: math3d.Mat4Identity()},
+			{MeshID: 3, World: math3d.Mat4Identity()},
+		},
+		TowerInstStart: 0,
+		TowerInstEnd:   4,
+	}
+	sc.WalkGrid = buildWalkableGrid(sc)
+
+	// Walking through the table must stay flat on the floor slab (10.14), never jumping to 11.07.
+	if got := sampleGroundHeight(sc, 0, 0, 10.14, walkStepUp); math.Abs(float64(got-10.14)) > 0.02 {
+		t.Fatalf("walking through table jumped vertically: got %.3f, want 10.140", got)
+	}
+	// Landing from above the table must also pass through to the floor slab (10.14).
+	if got := sampleGroundHeight(sc, 0, 0, 12.0, 0.25); math.Abs(float64(got-10.14)) > 0.02 {
+		t.Fatalf("landing over table stood on tabletop: got %.3f, want 10.140", got)
+	}
+}
+
+func TestTheStackGLBWalkGridExcludesTables(t *testing.T) {
+	glbPath := resolveModelGLBPath(defaultTowerGLBPath, fallbackTowerGLBPath)
+	sc := &streetScene{}
+	if err := appendGLB(sc, glbPath, math3d.Mat4Identity()); err != nil {
+		t.Skipf("the_stack GLB unavailable (%v)", err)
+	}
+	sc.TowerInstStart = 0
+	sc.TowerInstEnd = len(sc.Instances)
+	sc.WalkGrid = buildWalkableGrid(sc)
+
+	// Mall F1 tables (top at ~11.07m over floor at ~10.14m): walking & landing must stay on 10.14m.
+	for _, pt := range [][2]float32{{22.0, -17.0}, {45.8, -4.5}, {36.5, -15.2}} {
+		if y := sampleGroundHeight(sc, pt[0], pt[1], 10.14, walkStepUp); math.Abs(float64(y-10.14)) > 0.05 {
+			t.Fatalf("Mall F1 table (%.1f,%.1f) walk jumped to %.3f, want ~10.14", pt[0], pt[1], y)
+		}
+		if y := sampleGroundHeight(sc, pt[0], pt[1], 11.50, 0.25); math.Abs(float64(y-10.14)) > 0.05 {
+			t.Fatalf("Mall F1 table (%.1f,%.1f) drop landed at %.3f, want ~10.14", pt[0], pt[1], y)
+		}
+	}
+	// Office F1 desks & conference tables (top at ~55.94m over floor at ~55.14m).
+	for _, pt := range [][2]float32{{16.35, -4.95}, {-54.0, -17.2}, {0.0, -17.2}} {
+		if y := sampleGroundHeight(sc, pt[0], pt[1], 55.14, walkStepUp); math.Abs(float64(y-55.14)) > 0.05 {
+			t.Fatalf("Office F1 desk (%.1f,%.1f) walk jumped to %.3f, want ~55.14", pt[0], pt[1], y)
+		}
+		if y := sampleGroundHeight(sc, pt[0], pt[1], 57.00, 0.25); math.Abs(float64(y-55.14)) > 0.05 {
+			t.Fatalf("Office F1 desk (%.1f,%.1f) drop landed at %.3f, want ~55.14", pt[0], pt[1], y)
+		}
 	}
 }
 

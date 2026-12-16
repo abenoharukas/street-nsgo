@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -12,7 +14,16 @@ import (
 	"github.com/nsgo-dev/game/pkg/math3d"
 )
 
-const defaultTownSimJSPath = "../street-web/sim/town-sim.js"
+const defaultTownSimJSPath = "../street-web/share/town-sim.js"
+
+var esmImportRe = regexp.MustCompile(`(?ms)^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$`)
+
+func stripESMForScript(src string) string {
+	src = esmImportRe.ReplaceAllString(src, "")
+	src = strings.TrimPrefix(src, "export ")
+	src = strings.ReplaceAll(src, "\nexport ", "\n")
+	return src
+}
 
 type simCarMeta struct {
 	ModelKey  string
@@ -39,14 +50,25 @@ func newTownJSSim(jsPath string) (*townJSSim, error) {
 	if jsPath == "" {
 		jsPath = defaultTownSimJSPath
 	}
-	raw, err := os.ReadFile(jsPath)
-	if err != nil {
-		return nil, fmt.Errorf("read town-sim.js: %w", err)
+	shareDir := filepath.Dir(jsPath)
+	parts := []struct {
+		label string
+		path  string
+	}{
+		{"town-spec.js", filepath.Join(shareDir, "town-spec.js")},
+		{"terrain.js", filepath.Join(shareDir, "terrain.js")},
+		{"town-sim.js", jsPath},
 	}
-	src := string(raw)
-	// Strip ES module `export ` prefixes so the exact shared Web file runs in moejs.
-	src = strings.TrimPrefix(src, "export ")
-	src = strings.ReplaceAll(src, "\nexport ", "\n")
+	var srcBuf strings.Builder
+	for _, p := range parts {
+		raw, err := os.ReadFile(p.path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", p.label, err)
+		}
+		srcBuf.WriteString(stripESMForScript(string(raw)))
+		srcBuf.WriteByte('\n')
+	}
+	src := srcBuf.String()
 
 	bridge := `
 var __trafficSim = createClosedLoopTrafficSim({
