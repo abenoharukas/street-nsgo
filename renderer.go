@@ -321,12 +321,8 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 		pbr_draw.pbr_params.y,
 	) * night_glass_ibl + stack_glass_lit + street_glass_lit + glass_scatter + pbr_draw.emissive_cutoff.rgb * em_texel.rgb * atmo.fog_color.w;
 
-	let g_coord = (in.world_pos.x + in.world_pos.z + in.world_pos.y * 1.15) * 0.16;
-	let g_fw = abs(dpdx(g_coord)) + abs(dpdy(g_coord));
 	if (atmo.hemi_ground.w > 0.5) {
-		let bands = anime_glass_bands(g_coord, g_fw);
-		var a_glass = lit + vec3<f32>(0.75, 0.86, 1.04) * (bands * mix(0.36, 0.14, night_t_alpha));
-		a_glass = anime_apply_aerial_haze(a_glass, dist, view_dir);
+		var a_glass = anime_apply_aerial_haze(lit, dist, view_dir);
 		return vec4<f32>(anime_tonemap_srgb(a_glass * atmo.params.z), alpha);
 	}
 
